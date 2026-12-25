@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>等高線變 3D｜立體地形學習工具</title>
-  <meta name="description" content="拍下等高線地圖，即時變成可轉動的 3D 立體地形，幫助同學理解等高線、剖面圖及通視度。">
+  <meta name="description" content="拍下等高線地圖，自動判讀高度並即時變成可轉動的 3D 立體地形，幫助同學理解等高線、剖面圖及通視度。">
   <link rel="stylesheet" href="style.css">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏔️</text></svg>">
   <script type="importmap">
@@ -19,7 +19,7 @@
 <body>
   <header class="top">
     <h1>🏔️ 等高線變 3D</h1>
-    <p>拍下任何等高線地圖 → 標記高度 → 立即變成<b>可轉動的立體地形</b>，從不同方向觀察，看懂地形、解答地圖題！</p>
+    <p>拍下任何等高線地圖 → 自動判讀高度 → 立即變成<b>可轉動的立體地形</b>，從不同方向觀察，看懂地形、解答地圖題！</p>
   </header>
 
   <main>
@@ -27,26 +27,69 @@
     <section class="card" id="sec1">
       <h2><span class="num">1</span>載入地圖</h2>
       <div class="btnrow">
-        <label class="btn primary">📷 拍照<input type="file" id="fileCam" accept="image/*" capture="environment" hidden></label>
+        <label class="btn primary">📷 拍照即變 3D<input type="file" id="fileCam" accept="image/*" capture="environment" hidden></label>
         <label class="btn">🖼️ 選擇相片<input type="file" id="fileImg" accept="image/*" hidden></label>
         <span class="or">或試玩示範地形：</span>
         <select id="demoSel"></select>
         <button class="btn" id="demoBtn">▶ 載入示範</button>
       </div>
-      <p class="tip">📌 拍照時請<b>垂直對準</b>地圖、光線平均，只拍需要的範圍（可先用手機裁剪）。系統假設地圖<b>上方為北</b>。</p>
+
+      <div class="ai-bar">
+        <span id="engineBadge" class="engine-badge">⚡ 內置自動判讀（免設定）</span>
+        <label class="chk hidden" id="useAiWrap"><input type="checkbox" id="useAiToggle" checked> 優先使用 Gemini AI</label>
+        <button class="btn sm" id="aiCfgBtn">🤖 設定 Gemini AI</button>
+      </div>
+
+      <p class="tip">📌 拍照時請<b>垂直對準</b>地圖、光線平均，只拍需要的範圍（可先用手機裁剪）。系統假設地圖<b>上方為北</b>，相片載入後會自動判讀並生成 3D 地形。</p>
+
+      <div id="autoStatus" class="auto-status hidden">
+        <div id="autoProgress" class="auto-progress hidden">
+          <span class="spinner" aria-hidden="true"></span>
+          <span id="autoProgTxt">正在自動判讀地圖…</span>
+          <button class="btn sm hidden" id="skipOcrBtn">⏭️ 跳過文字辨識</button>
+        </div>
+        <div id="autoResult" class="auto-result hidden">
+          <div id="autoMsg" class="auto-msg"></div>
+          <div class="auto-controls">
+            <button class="btn sm" id="flipBtn">🔄 反轉高低</button>
+            <label class="inline-ctrl">等高距
+              <select id="quickIv">
+                <option value="">自動</option>
+                <option value="10">10 米</option>
+                <option value="20">20 米</option>
+                <option value="25">25 米</option>
+                <option value="50">50 米</option>
+                <option value="100">100 米</option>
+              </select>
+            </label>
+            <label class="inline-ctrl">線色
+              <select id="quickColor">
+                <option value="auto">自動</option>
+                <option value="dark">深色線</option>
+                <option value="brown">棕色線</option>
+              </select>
+            </label>
+            <button class="btn sm" id="reautoBtn">🔁 重新判讀</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="aiCard" class="ai-card hidden">
+        <div class="ai-card-title">🤖 AI 地形分析</div>
+        <p id="aiSummary" class="ai-summary"></p>
+        <div id="aiLandforms" class="landform-chips"></div>
+      </div>
+
       <div id="demoDesc" class="demo-desc hidden"></div>
     </section>
 
     <div class="workspace">
-      <!-- 2. 標記 -->
+      <!-- 2. 判讀結果及剖面選點 -->
       <section class="card" id="sec2">
-        <h2><span class="num">2</span>標記等高線高度</h2>
-        <div class="tools" id="tools">
-          <button data-tool="label" class="tool active">🖱️ 點選等高線</button>
-          <button data-tool="spot" class="tool">▲ 高度點</button>
-          <button data-tool="pen" class="tool">✏️ 描線</button>
-          <button data-tool="erase" class="tool">🧽 擦除</button>
-          <button data-tool="profile" class="tool">📏 剖面 A→B</button>
+        <h2><span class="num">2</span>判讀結果及剖面選點</h2>
+        <div class="tools" id="quickTools">
+          <button data-tool="profile" class="tool active">📏 剖面 A→B</button>
+          <span class="stats" id="stats"></span>
         </div>
         <div id="hint" class="hint"></div>
         <div class="mapwrap" id="mapwrap">
@@ -57,10 +100,23 @@
           <button class="btn sm" id="zoomOut" title="縮小">－</button>
           <span id="zoomTxt">100%</span>
           <button class="btn sm" id="zoomIn" title="放大">＋</button>
-          <button class="btn sm" id="undoBtn">↶ 復原</button>
-          <button class="btn sm" id="clearBtn">🗑️ 清除標記</button>
-          <span id="stats" class="stats"></span>
         </div>
+
+        <details class="settings" id="manualDetails">
+          <summary>🔧 手動微調（如自動判讀有誤差才需要）</summary>
+          <div class="tools" id="manualTools" style="margin-top:8px">
+            <button data-tool="label" class="tool">🖱️ 點選等高線</button>
+            <button data-tool="spot" class="tool">▲ 高度點</button>
+            <button data-tool="pen" class="tool">✏️ 描線</button>
+            <button data-tool="erase" class="tool">🧽 擦除</button>
+          </div>
+          <div class="row small">
+            <button class="btn sm" id="undoBtn">↶ 復原</button>
+            <button class="btn sm" id="clearBtn">🗑️ 清除標記</button>
+          </div>
+          <button class="btn big primary" id="genBtn">🏔️ 重新生成 3D</button>
+        </details>
+
         <details class="settings">
           <summary>⚙️ 進階設定</summary>
           <div class="grid2">
@@ -68,6 +124,7 @@
             <label>描線高度（米）<input type="number" id="penH" placeholder="例如 100"></label>
             <label>線條顏色
               <select id="lineColor">
+                <option value="auto" selected>自動偵測</option>
                 <option value="dark">深色／黑色線</option>
                 <option value="brown">棕色線（地形圖）</option>
               </select>
@@ -86,14 +143,13 @@
           </div>
           <p class="tip">「地圖實際闊度」：例如 1:20 000 地圖上 10 厘米闊 ＝ 2 公里。填寫後剖面圖會顯示真實距離及坡度，3D 的 1× 即真實比例。</p>
         </details>
-        <button class="btn big primary" id="genBtn">🏔️ 生成 3D 地形</button>
       </section>
 
       <!-- 3. 3D -->
       <section class="card" id="sec3">
         <h2><span class="num">3</span>立體地形 <small>（拖動轉動・雙指／滾輪縮放）</small></h2>
         <div class="view3d" id="view3d">
-          <div class="empty" id="viewEmpty">標記高度後按「生成 3D 地形」</div>
+          <div class="empty" id="viewEmpty">拍下或選擇地圖相片，系統會自動生成 3D 地形</div>
           <div id="tooltip" class="tooltip hidden"></div>
           <div id="legend" class="legend hidden"></div>
         </div>
@@ -118,6 +174,7 @@
         </div>
         <div class="row small">
           <label class="chk"><input type="checkbox" id="autoRot"> 自動旋轉</label>
+          <label class="chk"><input type="checkbox" id="showLandforms" checked> 顯示地形標註</label>
           <button class="btn sm" id="shotBtn">📸 下載截圖</button>
         </div>
         <p class="tip">💡 點擊 3D 地形任何位置，可顯示該處的估計高度。</p>
@@ -145,7 +202,7 @@
     </section>
   </main>
 
-  <!-- 高度輸入對話框 -->
+  <!-- 高度輸入對話框（手動微調用） -->
   <div id="dlg" class="dlg hidden">
     <div class="dlg-box">
       <div id="dlgTitle" class="dlg-title"></div>
@@ -161,9 +218,43 @@
       </div>
     </div>
   </div>
+
+  <!-- Gemini AI 設定對話框 -->
+  <div id="aiDlg" class="dlg hidden">
+    <div class="dlg-box dlg-wide">
+      <div class="dlg-title">🤖 設定 Gemini Vision AI（可選・免費配額）</div>
+      <p class="tip" style="margin-top:0">
+        內置自動判讀已支援一般等高線練習圖。如要判讀<b>真實香港 1:20 000 彩色地形圖</b>、<b>旋轉／倒置高度數字</b>、陰影相片，並獲得<b>自動地形解說與標註</b>，可填入免費的 Google AI Studio Gemini API 金鑰。
+      </p>
+      <p class="tip">
+        申請網址：<a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>
+      </p>
+      <div class="form-stack">
+        <label>Gemini API 金鑰
+          <input type="password" id="aiKeyInput" placeholder="AIza..." autocomplete="off">
+        </label>
+        <label>模型
+          <select id="aiModelSel">
+            <option value="gemini-2.5-flash">gemini-2.5-flash（推薦・較準確）</option>
+            <option value="gemini-2.0-flash">gemini-2.0-flash（較快）</option>
+          </select>
+        </label>
+        <label class="chk"><input type="checkbox" id="aiEnableChk" checked> 啟用 Gemini AI 優先判讀</label>
+      </div>
+      <p class="tip">🔒 金鑰只會儲存在你這個瀏覽器（localStorage），只會直接傳送至 Google Gemini API。</p>
+      <div class="dlg-row" style="justify-content:space-between">
+        <button class="btn" id="aiClearBtn">清除金鑰</button>
+        <div class="btnrow">
+          <button class="btn" id="aiCancelBtn">取消</button>
+          <button class="btn primary" id="aiSaveBtn">儲存並啟用</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
-  <footer>等高線變 3D・地理科學習工具・所有運算均在你的裝置上進行，相片不會上載。</footer>
+  <footer>等高線變 3D・地理科學習工具・內置自動判讀均在你的裝置上進行；如啟用 Gemini AI，相片會直接傳送至 Google Gemini API。</footer>
 
   <script type="module" src="app.js"></script>
 </body>

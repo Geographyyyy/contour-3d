@@ -1,7 +1,9 @@
-// app.js — 等高線變 3D 主程式
+// app.js — 等高線變 3D 主程式（全自動判讀 + 可選 Gemini Vision AI + 手動微調）
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { solveHeightmap, DEMOS, renderDemo } from './terrain.js';
+import { solveHeightmap, solveFromGrid, DEMOS, renderDemo } from './terrain.js';
+import { autoInterpret, detectLines } from './auto.js';
+import { readWithOCR, readWithGemini, getGeminiConfig, saveGeminiConfig, clearGeminiConfig } from './reader.js';
 
 const $ = (id) => document.getElementById(id);
 const mapCv = $('map');
@@ -12,23 +14,27 @@ const S = {
   det: null, erased: null, pen: null, labels: null,
   stamp: null, vis: null, visId: 0, queue: null,
   spots: [], anchors: [],
-  tool: 'label', lastH: null, highlight: null, zoom: 1,
+  tool: 'profile', lastH: null, highlight: null, zoom: 1,
   A: null, B: null, terrain: null,
   Wu: 100, Hu: 75, unitsPerM: 1,
   stroking: false, lastP: null,
+  // 自動判讀狀態
+  lastRead: null, forceSign: null, ivOverride: null,
+  mode: 'contour', aiGrid: null, landforms: [],
+  ocrAbort: null, autoRunning: false, usedColor: 'dark', hasDemo: false,
 };
 
 const HINTS = {
-  label: '🖱️ <b>點擊地圖上一條等高線</b>（紅色為系統偵測到的線），輸入它的高度。每條線或斷開的線段都要標記。建議<b>由低至高</b>逐條標記，系統會自動預填「上一條＋等高距」。',
-  spot: '▲ 點擊<b>山頂或高度點</b>位置並輸入高度。為山頂加高度點，可令 3D 山頂更自然（否則山頂會變成平台）。',
-  pen: '✏️ 如等高線<b>斷開或偵測不到</b>，可用手指／滑鼠沿線描畫，描出的線會使用設定中的「描線高度」。',
-  erase: '🧽 擦走錯誤的標記、高度點、文字或方格線，或把<b>黏在一起的兩條線切開</b>。',
   profile: '📏 在地圖上點選 <b>A</b>、<b>B</b> 兩點，下方會畫出<b>剖面圖</b>並判斷兩點能否互相看見（<b>通視度</b>），3D 圖亦會顯示剖面位置。',
+  label: '🖱️ <b>點擊地圖上一條等高線</b>（紅色為偵測到的線），修正它的高度，完成後按「重新生成 3D」。',
+  spot: '▲ 點擊<b>山頂或高度點</b>位置並輸入高度，完成後按「重新生成 3D」。',
+  pen: '✏️ 如等高線<b>斷開或偵測不到</b>，可用手指／滑鼠沿線描畫（使用「進階設定」中的描線高度）。',
+  erase: '🧽 擦走錯誤的標記、高度點、文字或方格線，或把<b>黏在一起的兩條線切開</b>。',
 };
 
 // ------------------------------------------------------------ 小工具
 let toastTimer;
-function toast(msg, ms = 2800) {
+function toast(msg, ms = 3200) {
   const t = $('toast');
   t.innerHTML = msg;
   t.classList.remove('hidden');
@@ -37,6 +43,7 @@ function toast(msg, ms = 2800) {
 }
 const interval = () => Math.max(0.01, parseFloat($('interval').value) || 20);
 const fmt = (v) => (Math.abs(v - Math.round(v)) < 0.05 ? String(Math.round(v)) : v.toFixed(1));
+const resetExag = () => { $('exag').value = '1'; $('exTxt').textContent = '1.0×'; };
 
 function askHeight(title, def) {
   return new Promise((resolve) => {
@@ -58,6 +65,71 @@ function askHeight(title, def) {
     $('dlgMinus').onclick = () => { inp.value = fmt((parseFloat(inp.value) || 0) - interval()); };
     inp.onkeydown = (e) => { if (e.key === 'Enter') ok(); else if (e.key === 'Escape') done(null); };
   });
+}
+
+function updateEngineBadge() {
+  const cfg = getGeminiConfig();
+  const badge = $('engineBadge');
+  const wrap = $('useAiWrap');
+  if (cfg.apiKey) {
+    wrap.classList.remove('hidden');
+    $('useAiToggle').checked = cfg.enabled;
+  } else {
+    wrap.classList.add('hidden');
+  }
+  if (cfg.enabled && cfg.apiKey) {
+    badge.textContent = `🤖 Gemini AI 深度判讀（${cfg.model}）`;
+    badge.classList.add('ai-on');
+  } else {
+    badge.textContent = '⚡ 內置自動判讀（免設定）';
+    badge.classList.remove('ai-on');
+  }
+}
+
+function updateAiCard(summary, landforms) {
+  const card = $('aiCard');
+  if (!summary && (!landforms || !landforms.length)) {
+    card.classList.add('hidden');
+    return;
+  }
+  $('aiSummary').textContent = summary || '';
+  $('aiSummary').classList.toggle('hidden', !summary);
+  const box = $('aiLandforms');
+  box.innerHTML = '';
+  for (const lf of landforms || []) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'landform-chip';
+    chip.textContent = lf.name;
+    chip.title = lf.desc || lf.name;
+    chip.onclick = () => {
+      toast(`<b>${lf.name}</b>：${lf.desc || '已於 3D 地形標註位置'}`, 4200);
+      if (S.terrain && camera && controls) {
+        const [x, z] = pxToWorld(lf.x, lf.y);
+        const y = localY(heightAtPx(lf.x, lf.y)) * exag();
+        controls.target.set(x, y, z);
+        camera.position.set(x + 22, y + 36, z + 38);
+        controls.update();
+      }
+    };
+    box.appendChild(chip);
+  }
+  card.classList.remove('hidden');
+}
+
+function setAutoProgress(txt, showSkip = false) {
+  $('autoStatus').classList.remove('hidden');
+  $('autoProgress').classList.remove('hidden');
+  $('autoResult').classList.add('hidden');
+  $('autoProgTxt').textContent = txt;
+  $('skipOcrBtn').classList.toggle('hidden', !showSkip);
+}
+
+function setAutoResult(html) {
+  $('autoStatus').classList.remove('hidden');
+  $('autoProgress').classList.add('hidden');
+  $('autoResult').classList.remove('hidden');
+  $('autoMsg').innerHTML = html;
 }
 
 // ------------------------------------------------------------ 復原
@@ -107,6 +179,7 @@ function setupFromCanvas(cv) {
 
 function handleFile(file) {
   if (!file) return;
+  if (S.ocrAbort) { S.ocrAbort.abort(); S.ocrAbort = null; }
   const url = URL.createObjectURL(file);
   const img = new Image();
   img.onload = () => {
@@ -117,86 +190,237 @@ function handleFile(file) {
     cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
     URL.revokeObjectURL(url);
     setupFromCanvas(cv);
+    S.hasDemo = false;
+    S.lastRead = null;
+    S.forceSign = null;
+    S.ivOverride = null;
+    S.mode = 'contour';
+    S.aiGrid = null;
+    S.landforms = [];
+    $('quickIv').value = '';
+    $('quickColor').value = $('lineColor').value;
+    resetExag();
     $('demoDesc').classList.add('hidden');
-    detect();
-    setTool('label');
-    render();
-    updateProfile();
-    toast('已載入！請點選等高線並輸入高度');
-    $('sec2').scrollIntoView({ behavior: 'smooth' });
+    updateAiCard(null, []);
+    $('manualDetails').open = false;
+    runAutoPipeline({ skipRead: false });
   };
   img.onerror = () => toast('無法讀取此圖片，請試另一張');
   img.src = url;
 }
 
 function loadDemo() {
+  if (S.ocrAbort) { S.ocrAbort.abort(); S.ocrAbort = null; }
   const demo = DEMOS.find((d) => d.id === $('demoSel').value) || DEMOS[0];
   const r = renderDemo(demo);
   setupFromCanvas(r.canvas);
+  S.hasDemo = true;
+  S.lastRead = null;
+  S.forceSign = null;
+  S.ivOverride = null;
+  S.mode = 'contour';
+  S.aiGrid = null;
+  S.landforms = [];
   S.det.set(r.mask);
   S.labels.set(r.labels);
   S.spots = r.spots;
   $('interval').value = demo.interval;
   $('lineColor').value = 'brown';
+  $('quickColor').value = 'brown';
+  resetExag();
+  $('autoStatus').classList.add('hidden');
+  updateAiCard(null, []);
   $('demoDesc').innerHTML = `<b>${demo.name}</b>：${demo.desc}`;
   $('demoDesc').classList.remove('hidden');
-  // 預設剖面：由西至東橫越中間
   S.A = { x: Math.round(S.W * 0.06), y: Math.round(S.H * 0.5) };
   S.B = { x: Math.round(S.W * 0.94), y: Math.round(S.H * 0.5) };
-  if (demo.id === 'concave') { S.A = { x: Math.round(S.W * 0.5), y: Math.round(S.H * 0.06) }; S.B = { x: Math.round(S.W * 0.5), y: Math.round(S.H * 0.94) }; }
+  if (demo.id === 'concave') {
+    S.A = { x: Math.round(S.W * 0.5), y: Math.round(S.H * 0.06) };
+    S.B = { x: Math.round(S.W * 0.5), y: Math.round(S.H * 0.94) };
+  }
+  setTool('profile');
   render();
   generate(true);
 }
 
-// ------------------------------------------------------------ 線條偵測
-function detect() {
-  if (!S.photoData) return;
-  const { W, H } = S, n = W * H, d = S.photoData.data;
-  const f = new Float32Array(n);
-  const brown = $('lineColor').value === 'brown';
-  for (let i = 0, j = 0; i < n; i++, j += 4) {
-    const r = d[j], g = d[j + 1], b = d[j + 2];
-    f[i] = brown ? 255 - 1.8 * Math.max(0, r - b) : 0.299 * r + 0.587 * g + 0.114 * b;
-  }
-  // 積分圖 → 自適應閾值（應付相片光暗不均）
-  const W1 = W + 1, I = new Float64Array(W1 * (H + 1));
-  for (let y = 0; y < H; y++) {
-    let rs = 0;
-    for (let x = 0; x < W; x++) { rs += f[y * W + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + rs; }
-  }
-  const R = Math.max(6, Math.round(Math.max(W, H) / 70));
-  const C = 64 - +$('sens').value;
-  for (let y = 0; y < H; y++) {
-    const y0 = Math.max(0, y - R), y1 = Math.min(H, y + R + 1);
-    for (let x = 0; x < W; x++) {
-      const x0 = Math.max(0, x - R), x1 = Math.min(W, x + R + 1);
-      const sum = I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0];
-      const mean = sum / ((y1 - y0) * (x1 - x0));
-      S.det[y * W + x] = f[y * W + x] < mean - C ? 1 : 0;
-    }
-  }
-  removeSmall(S.det, 25);
-}
-
-function removeSmall(m, minSize) {
-  const { W, H } = S, n = W * H, vis = new Uint8Array(n), q = S.queue;
-  for (let s = 0; s < n; s++) {
-    if (!m[s] || vis[s]) continue;
-    let head = 0, tail = 0;
-    q[tail++] = s; vis[s] = 1;
-    while (head < tail) {
-      const i = q[head++], x = i % W, y = (i / W) | 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const yy = y + dy; if (yy < 0 || yy >= H) continue;
-        for (let dx = -1; dx <= 1; dx++) {
-          const xx = x + dx; if (xx < 0 || xx >= W) continue;
-          const k = yy * W + xx;
-          if (m[k] && !vis[k]) { vis[k] = 1; q[tail++] = k; }
-        }
+// ------------------------------------------------------------ 自動判讀管線
+function setDefaultProfile() {
+  if (S.A && S.B) return;
+  let py = S.H * 0.5;
+  if (S.spots.length) {
+    const highest = S.spots.reduce((b, c) => (c.h > b.h ? c : b), S.spots[0]);
+    py = Math.max(S.H * 0.12, Math.min(S.H * 0.88, highest.y));
+  } else if (S.terrain) {
+    let best = -Infinity, by = Math.floor(S.terrain.h / 2);
+    for (let y = 0; y < S.terrain.h; y++) {
+      for (let x = 0; x < S.terrain.w; x++) {
+        const v = S.terrain.data[y * S.terrain.w + x];
+        if (v > best) { best = v; by = y; }
       }
     }
-    if (tail < minSize) for (let k = 0; k < tail; k++) m[q[k]] = 0;
+    py = (by / Math.max(1, S.terrain.h - 1)) * S.H;
   }
+  S.A = { x: Math.round(S.W * 0.08), y: Math.round(py) };
+  S.B = { x: Math.round(S.W * 0.92), y: Math.round(py) };
+}
+
+function flipGridValues(grid) {
+  let mn = Infinity, mx = -Infinity;
+  for (const row of grid) for (const v of row) { if (v < mn) mn = v; if (v > mx) mx = v; }
+  const sum = mn + mx;
+  return grid.map((row) => row.map((v) => sum - v));
+}
+
+async function runAutoPipeline({ skipRead = false } = {}) {
+  if (!S.photoData) return;
+  S.autoRunning = true;
+
+  try {
+    // 階段 1：自動讀取地圖文字／AI 深度判讀
+    if (!skipRead) {
+      const cfg = getGeminiConfig();
+      let readRes = null;
+      if (cfg.enabled && cfg.apiKey) {
+        setAutoProgress(`🤖 Gemini AI（${cfg.model}）正在判讀地圖…`, false);
+        try {
+          readRes = await readWithGemini(S.photo, cfg.apiKey, cfg.model, (msg) => setAutoProgress(msg, false));
+        } catch (err) {
+          toast(`⚠️ ${err.message}，已自動改用內置辨識`, 4500);
+          readRes = null;
+        }
+      }
+      if (!readRes) {
+        const ctrl = new AbortController();
+        S.ocrAbort = ctrl;
+        setAutoProgress('正在準備內置自動判讀…', true);
+        readRes = await readWithOCR(S.photo, (msg) => setAutoProgress(msg, true), ctrl.signal);
+        S.ocrAbort = null;
+      }
+      S.lastRead = readRes;
+      if (readRes.realWidthKm && readRes.realWidthKm > 0) {
+        $('realW').value = readRes.realWidthKm;
+      }
+    }
+
+    setAutoProgress('正在分析等高線拓撲及生成 3D 地形…', false);
+    // 讓瀏覽器有機會更新進度 UI
+    await new Promise((r) => setTimeout(r, 20));
+
+    const res = S.lastRead || { source: 'none', labels: [], textBoxes: [], interval: null, lineColor: null, mapType: 'simple', grid: null, landforms: [], summary: null };
+
+    // 階段 2：線條偵測與拓撲求解
+    const uiColor = $('lineColor').value;
+    const colorPref = uiColor === 'auto' && res.lineColor ? res.lineColor : uiColor;
+    const detRes = detectLines(S.photoData, S.W, S.H, colorPref, +$('sens').value);
+    S.usedColor = detRes.usedColor;
+    S.erased.fill(0);
+    S.pen.fill(0);
+    S.det.set(detRes.mask);
+
+    const reqIv = S.ivOverride != null ? S.ivOverride : (res.interval || null);
+    const autoRes = autoInterpret({
+      W: S.W,
+      H: S.H,
+      mask: S.det,
+      labels: res.labels || [],
+      textBoxes: res.textBoxes || [],
+      interval: reqIv,
+      fallbackInterval: interval(),
+      forceSign: S.forceSign,
+    });
+
+    // 階段 3：混合模式選擇（複雜地形圖優先用 Gemini 網格，簡單等高線圖優先用精確線條重建）
+    const contourLabelCount = (res.labels || []).filter((l) => l.kind !== 'spot').length;
+    const useGrid = res.source === 'gemini' && Array.isArray(res.grid) && (
+      res.mapType === 'topo' ||
+      autoRes.nLines < 3 ||
+      (contourLabelCount >= 2 && autoRes.usedLabels < Math.max(1, contourLabelCount * 0.4))
+    );
+
+    let generated = false;
+    let msgHtml = '';
+
+    if (useGrid) {
+      S.mode = 'grid';
+      S.aiGrid = res.grid;
+      const gridToUse = S.forceSign === -1 ? flipGridValues(res.grid) : res.grid;
+      S.labels.fill(NaN);
+      const rawSpots = (res.labels || []).filter((l) => l.kind === 'spot').map((l) => ({ x: Math.round(l.x), y: Math.round(l.y), h: l.value }));
+      S.spots = S.forceSign === -1 ? (() => {
+        let mn = Infinity, mx = -Infinity;
+        for (const row of res.grid) for (const v of row) { if (v < mn) mn = v; if (v > mx) mx = v; }
+        return rawSpots.map((sp) => ({ ...sp, h: mn + mx - sp.h }));
+      })() : rawSpots;
+      S.anchors = (res.labels || []).filter((l) => l.kind === 'contour').map((l) => ({ x: Math.round(l.x), y: Math.round(l.y), h: l.value }));
+      $('interval').value = S.ivOverride || res.interval || 20;
+      S.terrain = solveFromGrid(gridToUse, S.spots, S.W, S.H, +$('quality').value, +$('smooth').value);
+      $('surface').value = 'photoContour';
+      generated = true;
+      msgHtml = `✅ <b>Gemini AI 深度地形重建完成</b>（複雜地形圖模式・採用 ${S.spots.length} 個高度點・等高距 ${fmt(interval())} 米・已套用原圖）`;
+    } else {
+      S.mode = 'contour';
+      S.aiGrid = null;
+      S.det.set(autoRes.mask);
+      S.labels.set(autoRes.lineHeights);
+      S.spots = autoRes.spots;
+      S.anchors = autoRes.anchors;
+      $('interval').value = autoRes.interval;
+
+      const distinct = new Set();
+      let last = NaN;
+      for (let i = 0; i < S.labels.length; i++) {
+        const v = S.labels[i];
+        if (v === v && v !== last) { distinct.add(v); last = v; if (distinct.size >= 2) break; }
+      }
+      for (const sp of S.spots) distinct.add(sp.h);
+
+      if (distinct.size >= 2) {
+        S.terrain = solveHeightmap(S.labels, S.W, S.H, S.spots, +$('quality').value, +$('smooth').value);
+        $('surface').value = 'hyps';
+        generated = true;
+        const engName = res.source === 'gemini' ? 'Gemini AI' : res.source === 'ocr' ? '內置自動判讀' : '純結構自動判讀';
+        const colorTxt = S.usedColor === 'brown' ? '棕色線' : '深色線';
+        const ivTxt = `${fmt(autoRes.interval)} 米` + (autoRes.ivSource === 'ai' ? '（AI 讀出）' : autoRes.ivSource === 'labels' ? '（自動推斷）' : '');
+        const relTxt = autoRes.relative
+          ? '・<b>相對高度模式</b>（未讀到清晰數字，如方向相反請按「🔄 反轉高低」）'
+          : `・採用 ${autoRes.usedLabels} 個高度標示`;
+        const noteErr = res.source === 'none' && res.error ? `<br><small style="color:#5f706c">ℹ️ ${res.error}</small>` : '';
+        msgHtml = `✅ <b>${engName}完成</b>（偵測到 ${autoRes.nLines} 條${colorTxt}・等高距 ${ivTxt}${relTxt}）${noteErr}`;
+      } else {
+        S.terrain = null;
+        msgHtml = `⚠️ <b>暫時未能自動偵測足夠的等高線</b>（只找到 ${autoRes.nLines} 條）。建議切換「線色」、到「進階設定」調整靈敏度，或啟用 <b>🤖 Gemini AI</b> 處理複雜／陰影地圖。`;
+      }
+    }
+
+    // 階段 4：地形標註、預設剖面與 3D 繪製
+    S.landforms = res.landforms || [];
+    updateAiCard(res.summary, S.landforms);
+    setAutoResult(msgHtml);
+    setTool('profile');
+
+    if (generated) {
+      setDefaultProfile();
+      build3D(true);
+      updateProfile();
+      if (window.innerWidth < 1000) $('sec3').scrollIntoView({ behavior: 'smooth' });
+    } else {
+      updateProfile();
+    }
+    render();
+  } catch (err) {
+    console.error(err);
+    setAutoResult(`❌ 自動判讀失敗：${err.message || err}`);
+  } finally {
+    S.autoRunning = false;
+  }
+}
+
+// ------------------------------------------------------------ 手動重新偵測（供進階設定／手動微調）
+function detect() {
+  if (!S.photoData) return;
+  const detRes = detectLines(S.photoData, S.W, S.H, $('lineColor').value, +$('sens').value);
+  S.usedColor = detRes.usedColor;
+  S.det.set(detRes.mask);
 }
 
 const isLine = (i) => (S.det[i] && !S.erased[i]) || S.pen[i];
@@ -252,8 +476,8 @@ function render() {
   if (!S.photoData) return;
   const { W, H } = S, n = W * H;
   const out = mapCtx.createImageData(W, H), o = out.data, p = S.photoData.data;
-  const showDet = $('showDet').checked;
-  let lmin = Infinity, lmax = -Infinity, lastV = NaN, linePieces = 0;
+  const showDet = $('showDet').checked && S.mode !== 'grid';
+  let lmin = Infinity, lmax = -Infinity, lastV = NaN;
   const heights = new Set();
   for (let i = 0; i < n; i++) {
     const v = S.labels[i];
@@ -261,18 +485,21 @@ function render() {
   }
   for (const s of S.spots) { if (s.h < lmin) lmin = s.h; if (s.h > lmax) lmax = s.h; }
   const range = Math.max(1e-6, lmax - lmin);
+  const dim = S.mode === 'grid' ? 0.92 : 0.7;
+  const lift = S.mode === 'grid' ? 20 : 76;
   for (let i = 0, j = 0; i < n; i++, j += 4) {
-    o[j] = p[j] * 0.7 + 76; o[j + 1] = p[j + 1] * 0.7 + 76; o[j + 2] = p[j + 2] * 0.7 + 76; o[j + 3] = 255;
+    o[j] = p[j] * dim + lift; o[j + 1] = p[j + 1] * dim + lift; o[j + 2] = p[j + 2] * dim + lift; o[j + 3] = 255;
     if (showDet && isLine(i)) { o[j] = 235; o[j + 1] = 70; o[j + 2] = 70; }
   }
-  // 已標記像素（以顏色表示高度：藍低紅高），稍為加粗方便看見
-  for (let i = 0; i < n; i++) {
-    const v = S.labels[i];
-    if (v !== v) continue;
-    const [r, g, b] = hsl(240 * (1 - (v - lmin) / range), 0.95, 0.42);
-    for (const k of [i, i + 1, i + W]) {
-      if (k >= n) continue;
-      const j = k * 4; o[j] = r; o[j + 1] = g; o[j + 2] = b;
+  if (S.mode !== 'grid') {
+    for (let i = 0; i < n; i++) {
+      const v = S.labels[i];
+      if (v !== v) continue;
+      const [r, g, b] = hsl(240 * (1 - (v - lmin) / range), 0.95, 0.42);
+      for (const k of [i, i + 1, i + W]) {
+        if (k >= n) continue;
+        const j = k * 4; o[j] = r; o[j + 1] = g; o[j + 2] = b;
+      }
     }
   }
   if (S.highlight) for (const i of S.highlight) { const j = i * 4; o[j] = 255; o[j + 1] = 200; o[j + 2] = 0; }
@@ -290,18 +517,19 @@ function render() {
   }
   for (const s of S.spots) {
     const r = fs * 0.55;
-    mapCtx.fillStyle = '#d50000';
+    mapCtx.fillStyle = s.auto ? '#ef6c00' : '#d50000';
     mapCtx.beginPath(); mapCtx.moveTo(s.x, s.y - r); mapCtx.lineTo(s.x - r, s.y + r * 0.8); mapCtx.lineTo(s.x + r, s.y + r * 0.8); mapCtx.closePath(); mapCtx.fill();
     const t = '▲' + fmt(s.h), tw = mapCtx.measureText(t).width;
     mapCtx.fillStyle = 'rgba(255,255,255,0.88)';
     mapCtx.fillRect(s.x - tw / 2 - 3, s.y + r + 2, tw + 6, fs * 1.2);
-    mapCtx.fillStyle = '#b71c1c';
+    mapCtx.fillStyle = s.auto ? '#e65100' : '#b71c1c';
     mapCtx.fillText(t, s.x, s.y + r + 2 + fs * 0.6);
   }
   if (S.A) drawAB();
 
-  linePieces = S.anchors.length;
-  $('stats').textContent = `已標記 ${heights.size} 個高度・${S.spots.length} 個高度點` + (linePieces ? '' : '');
+  $('stats').textContent = S.mode === 'grid'
+    ? `AI 網格重建・${S.anchors.length} 個參考標籤・${S.spots.length} 個高度點`
+    : `已判讀 ${heights.size} 個高度・${S.spots.length} 個高度點`;
 }
 
 function drawAB() {
@@ -328,7 +556,7 @@ function drawAB() {
 function setTool(t) {
   S.tool = t;
   document.querySelectorAll('.tool').forEach((b) => b.classList.toggle('active', b.dataset.tool === t));
-  $('hint').innerHTML = HINTS[t];
+  $('hint').innerHTML = HINTS[t] || '';
   mapCv.style.touchAction = t === 'pen' || t === 'erase' ? 'none' : 'manipulation';
 }
 
@@ -380,6 +608,7 @@ mapCv.addEventListener('pointerdown', async (e) => {
   const p = toImg(e);
   downInfo = { cx: e.clientX, cy: e.clientY };
   if (S.tool === 'pen' || S.tool === 'erase') {
+    S.mode = 'contour';
     if (S.tool === 'pen' && Number.isNaN(parseFloat($('penH').value))) {
       const h = await askHeight('描線前，請先輸入這條線的高度：', S.lastH ?? '');
       if (h == null) return;
@@ -422,6 +651,7 @@ mapCv.addEventListener('pointercancel', () => { if (S.stroking) { S.stroking = f
 
 async function handleClick(p) {
   if (S.tool === 'label') {
+    S.mode = 'contour';
     const idx = nearestLine(p, Math.max(4, Math.round(14 * p.scale)));
     if (idx < 0) { toast('附近找不到線條：可放大地圖、調高偵測靈敏度，或用 ✏️ 描線'); return; }
     const comp = flood(idx);
@@ -456,11 +686,11 @@ async function handleClick(p) {
     else S.B = { x: p.x, y: p.y };
     render();
     updateProfile();
-    if (S.B && !S.terrain) toast('已選好 A、B，請按「生成 3D 地形」');
+    if (S.B && !S.terrain) toast('已選好 A、B，請等待或按「重新生成 3D」');
   }
 }
 
-// ------------------------------------------------------------ 生成
+// ------------------------------------------------------------ 手動重新生成
 function generate(silent = false) {
   if (!S.photoData) { toast('請先載入地圖'); return; }
   const set = new Set();
@@ -470,7 +700,8 @@ function generate(silent = false) {
     if (v === v && v !== last) { set.add(v); last = v; if (set.size > 2) break; }
   }
   for (const s of S.spots) set.add(s.h);
-  if (set.size < 2) { toast('最少要標記 <b>兩個不同高度</b> 的等高線／高度點，才可生成 3D 地形'); return; }
+  if (set.size < 2) { toast('最少需要 <b>兩個不同高度</b> 的等高線／高度點，才可生成 3D 地形'); return; }
+  S.mode = 'contour';
   $('genBtn').textContent = '⏳ 計算中…';
   setTimeout(() => {
     try {
@@ -478,20 +709,19 @@ function generate(silent = false) {
       build3D(true);
       updateProfile();
       if (!silent) {
-        if (!S.spots.length) toast('完成！提示：在山頂加「▲ 高度點」可令山頂更自然', 4000);
-        else toast('完成！試轉動 3D 地形，從不同方向觀察');
+        toast('已重新生成 3D 地形！');
         if (window.innerWidth < 1000) $('sec3').scrollIntoView({ behavior: 'smooth' });
       }
     } catch (err) {
       console.error(err);
       toast('生成失敗：' + err.message);
     }
-    $('genBtn').textContent = '🏔️ 生成 3D 地形';
+    $('genBtn').textContent = '🏔️ 重新生成 3D';
   }, 30);
 }
 
 // ------------------------------------------------------------ 3D
-let renderer, scene, camera, controls, group, terrainMesh, compass, abSprites = [], profileGroup, clickMarker;
+let renderer, scene, camera, controls, group, terrainMesh, compass, abSprites = [], landformSprites = [], profileGroup, clickMarker;
 const raycaster = new THREE.Raycaster();
 
 function init3D() {
@@ -514,7 +744,7 @@ function init3D() {
   controls.autoRotateSpeed = 1.2;
   scene.add(new THREE.HemisphereLight(0xffffff, 0x8a7f6a, 1.6));
   const dl = new THREE.DirectionalLight(0xffffff, 2.2);
-  dl.position.set(-80, 120, -60); // 由西北方照射（地圖慣例）
+  dl.position.set(-80, 120, -60);
   scene.add(dl);
   group = new THREE.Group();
   scene.add(group);
@@ -625,20 +855,25 @@ function updateLegend() {
   lg.classList.remove('hidden');
 }
 
-function textSprite(txt, color = '#c62828', size = 5) {
+function textSprite(txt, color = '#c62828', size = 5, widthMul = 2) {
   const c = document.createElement('canvas');
-  c.width = 256; c.height = 128;
+  c.width = Math.max(256, Math.round(128 * widthMul)); c.height = 128;
   const ctx = c.getContext('2d');
-  ctx.fillStyle = 'rgba(255,255,255,0.88)';
-  ctx.beginPath(); ctx.roundRect(8, 14, 240, 100, 30); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.9)';
+  ctx.beginPath(); ctx.roundRect(8, 14, c.width - 16, 100, 30); ctx.fill();
   ctx.fillStyle = color;
-  ctx.font = 'bold 72px "Noto Sans TC", sans-serif';
+  let fs = 68;
+  ctx.font = `bold ${fs}px "Noto Sans TC", sans-serif`;
+  while (ctx.measureText(txt).width > c.width - 42 && fs > 30) {
+    fs -= 4;
+    ctx.font = `bold ${fs}px "Noto Sans TC", sans-serif`;
+  }
   ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(txt, 128, 68);
+  ctx.fillText(txt, c.width / 2, 66);
   const tex = new THREE.CanvasTexture(c);
   tex.colorSpace = THREE.SRGBColorSpace;
   const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false }));
-  sp.scale.set(size * 2, size, 1);
+  sp.scale.set(size * widthMul, size, 1);
   sp.renderOrder = 10;
   return sp;
 }
@@ -703,6 +938,7 @@ function build3D(resetView) {
 
   group.scale.y = exag();
   profileGroup = null;
+  placeLandformSprites();
   updateProfile3D();
   if (resetView) setView('default');
 }
@@ -750,6 +986,19 @@ function clearProfile3D() {
   abSprites = [];
 }
 
+function placeLandformSprites() {
+  for (const s of landformSprites) { scene.remove(s); disposeObj(s); }
+  landformSprites = [];
+  if (!S.terrain || !scene || !$('showLandforms').checked || !S.landforms.length) return;
+  for (const lf of S.landforms) {
+    const sp = textSprite(lf.name, '#243e8a', 4.2, Math.max(2.2, Math.min(4.2, lf.name.length * 0.72 + 1)));
+    const [x, z] = pxToWorld(lf.x, lf.y);
+    sp.position.set(x, localY(heightAtPx(lf.x, lf.y)) * exag() + 5.5, z);
+    scene.add(sp);
+    landformSprites.push(sp);
+  }
+}
+
 let lastProfile = null;
 function updateProfile3D() {
   clearProfile3D();
@@ -766,7 +1015,6 @@ function updateProfile3D() {
     pts.push(new THREE.Vector3(x, y + 0.12, z));
     cur.push([x, y, z]);
   }
-  // 剖面「切面」
   const cp = [];
   for (let i = 0; i < N - 1; i++) {
     const [x0, y0, z0] = cur[i], [x1, y1, z1] = cur[i + 1];
@@ -776,7 +1024,6 @@ function updateProfile3D() {
   cg.setAttribute('position', new THREE.Float32BufferAttribute(cp, 3));
   profileGroup.add(new THREE.Mesh(cg, new THREE.MeshBasicMaterial({ color: 0xff3d00, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false })));
   profileGroup.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 200, 0.28, 6), new THREE.MeshBasicMaterial({ color: 0xd50000 })));
-  // 視線
   const a = pts[0].clone(), b = pts[N - 1].clone();
   a.y += 0.3; b.y += 0.3;
   profileGroup.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.LineCurve3(a, b), 1, 0.18, 6), new THREE.MeshBasicMaterial({ color: block < 0 ? 0x2e7d32 : 0xd50000, transparent: true, opacity: 0.85 })));
@@ -816,20 +1063,19 @@ function updateProfile() {
   if (!S.terrain || !S.A || !S.B) {
     lastProfile = null;
     ctx.fillStyle = '#78909c'; ctx.font = '15px sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText(!S.terrain ? '請先生成 3D 地形，再用「📏 剖面 A→B」工具在地圖上點選兩點' : '用「📏 剖面 A→B」工具在地圖上點選 A、B 兩點', cw / 2, ch / 2);
+    ctx.fillText(!S.terrain ? '載入地圖後會自動生成 3D 地形，再用「📏 剖面 A→B」點選兩點' : '用「📏 剖面 A→B」工具在地圖上點選 A、B 兩點', cw / 2, ch / 2);
     info.innerHTML = '';
     clearProfile3D();
     return;
   }
   const N = 300, { A, B } = S, hs = new Float32Array(N);
   for (let i = 0; i < N; i++) { const t = i / (N - 1); hs[i] = heightAtPx(A.x + (B.x - A.x) * t, A.y + (B.y - A.y) * t); }
-  let hmin = Infinity, hmax = -Infinity, imax = 0;
-  for (let i = 0; i < N; i++) { if (hs[i] < hmin) hmin = hs[i]; if (hs[i] > hmax) { hmax = hs[i]; imax = i; } }
+  let hmin = Infinity, hmax = -Infinity;
+  for (let i = 0; i < N; i++) { if (hs[i] < hmin) hmin = hs[i]; if (hs[i] > hmax) hmax = hs[i]; }
   const km = parseFloat($('realW').value);
   const pxLen = Math.hypot(B.x - A.x, B.y - A.y);
   const distM = km > 0 ? (pxLen * km * 1000) / (S.W - 1) : null;
 
-  // 通視度：中間有沒有地面高於 A–B 視線
   const tol = Math.max(0.5, (hmax - hmin) * 0.004);
   let block = -1, worst = 0;
   for (let i = 1; i < N - 1; i++) {
@@ -911,6 +1157,47 @@ function updateProfile() {
   updateProfile3D();
 }
 
+// ------------------------------------------------------------ Gemini AI 設定對話框
+function openAiDialog() {
+  const cfg = getGeminiConfig();
+  $('aiKeyInput').value = cfg.apiKey;
+  $('aiModelSel').value = cfg.model;
+  $('aiEnableChk').checked = cfg.apiKey ? cfg.enabled : true;
+  $('aiDlg').classList.remove('hidden');
+  setTimeout(() => $('aiKeyInput').focus(), 60);
+}
+$('aiCfgBtn').onclick = openAiDialog;
+$('aiCancelBtn').onclick = () => $('aiDlg').classList.add('hidden');
+$('aiClearBtn').onclick = () => {
+  clearGeminiConfig();
+  $('aiKeyInput').value = '';
+  $('aiDlg').classList.add('hidden');
+  updateEngineBadge();
+  toast('已清除 Gemini API 金鑰，改用內置自動判讀');
+};
+$('aiSaveBtn').onclick = () => {
+  const key = $('aiKeyInput').value.trim();
+  const model = $('aiModelSel').value;
+  const enabled = $('aiEnableChk').checked;
+  if (!key) {
+    toast('請輸入 API 金鑰，或按「清除金鑰」');
+    return;
+  }
+  saveGeminiConfig({ apiKey: key, model, enabled });
+  $('aiDlg').classList.add('hidden');
+  updateEngineBadge();
+  toast('已儲存 Gemini AI 設定！');
+  if (S.photoData && !S.hasDemo && enabled) {
+    S.forceSign = null;
+    runAutoPipeline({ skipRead: false });
+  }
+};
+$('useAiToggle').onchange = (e) => {
+  const cfg = getGeminiConfig();
+  saveGeminiConfig({ ...cfg, enabled: e.target.checked });
+  updateEngineBadge();
+};
+
 // ------------------------------------------------------------ 綁定介面
 for (const d of DEMOS) {
   const o = document.createElement('option');
@@ -932,19 +1219,52 @@ $('clearBtn').onclick = () => {
   endAction();
   render();
 };
-$('lineColor').onchange = () => { detect(); render(); };
-$('sens').onchange = () => { detect(); render(); };
+
+// 自動判讀快速控制列
+$('flipBtn').onclick = () => {
+  if (!S.photoData || S.hasDemo) return;
+  S.forceSign = S.forceSign === -1 ? 1 : -1;
+  runAutoPipeline({ skipRead: true });
+};
+$('quickIv').onchange = (e) => {
+  S.ivOverride = e.target.value ? parseFloat(e.target.value) : null;
+  if (S.photoData && !S.hasDemo) runAutoPipeline({ skipRead: true });
+};
+$('quickColor').onchange = (e) => {
+  $('lineColor').value = e.target.value;
+  if (S.photoData && !S.hasDemo) runAutoPipeline({ skipRead: true });
+  else { detect(); render(); }
+};
+$('reautoBtn').onclick = () => {
+  if (!S.photoData || S.hasDemo) return;
+  S.forceSign = null;
+  runAutoPipeline({ skipRead: false });
+};
+$('skipOcrBtn').onclick = () => {
+  if (S.ocrAbort) S.ocrAbort.abort();
+};
+
+$('lineColor').onchange = () => {
+  $('quickColor').value = $('lineColor').value;
+  if (S.photoData && !S.hasDemo && S.tool === 'profile') runAutoPipeline({ skipRead: true });
+  else { detect(); render(); }
+};
+$('sens').onchange = () => {
+  if (S.photoData && !S.hasDemo && S.tool === 'profile') runAutoPipeline({ skipRead: true });
+  else { detect(); render(); }
+};
 $('showDet').onchange = render;
 $('genBtn').onclick = () => generate(false);
 $('surface').onchange = () => { if (terrainMesh) { terrainMesh.material.map.dispose(); terrainMesh.material.map = makeTexture(); terrainMesh.material.needsUpdate = true; } };
-$('interval').onchange = () => { $('surface').onchange(); updateProfile(); };
+$('interval').onchange = () => { if (terrainMesh) $('surface').onchange(); updateProfile(); };
 $('realW').onchange = () => { if (S.terrain) { build3D(true); updateProfile(); } };
 $('exag').oninput = () => {
   $('exTxt').textContent = exag().toFixed(1) + '×';
-  if (group) { group.scale.y = exag(); placeABSprites(); }
+  if (group) { group.scale.y = exag(); placeABSprites(); placeLandformSprites(); }
   if (clickMarker) { scene.remove(clickMarker); clickMarker = null; $('tooltip').classList.add('hidden'); }
 };
 $('autoRot').onchange = (e) => { if (controls) controls.autoRotate = e.target.checked; };
+$('showLandforms').onchange = placeLandformSprites;
 document.querySelectorAll('[data-view]').forEach((b) => (b.onclick = () => setView(b.dataset.view)));
 $('shotBtn').onclick = () => {
   if (!renderer || !S.terrain) { toast('請先生成 3D 地形'); return; }
@@ -956,9 +1276,10 @@ $('shotBtn').onclick = () => {
 let rz;
 window.addEventListener('resize', () => { clearTimeout(rz); rz = setTimeout(updateProfile, 150); });
 
-setTool('label');
+updateEngineBadge();
+setTool('profile');
 updateProfile();
-// 首次打開時自動載入示範，讓同學立即看到效果；亦支援 ?img=圖片網址 直接載入指定地圖（同源或支援 CORS 的圖片）
+// 首次打開時自動載入示範；亦支援 ?img=圖片網址 直接載入並自動判讀
 const imgParam = new URLSearchParams(location.search).get('img');
 if (imgParam) {
   fetch(imgParam).then((r) => r.blob()).then((b) => handleFile(b)).catch(() => { toast('無法載入指定圖片'); });

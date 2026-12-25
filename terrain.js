@@ -143,6 +143,105 @@ export function solveHeightmap(labels, W, H, spots, longSide = 220, smooth = 2) 
   return { w: gw, h: gh, data: u, min, max };
 }
 
+function cubicInterp(p0, p1, p2, p3, t) {
+  const t2 = t * t, t3 = t2 * t;
+  return 0.5 * (
+    (2 * p1) +
+    (-p0 + p2) * t +
+    (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+    (-p0 + 3 * p1 - 3 * p2 + p3) * t3
+  );
+}
+
+/**
+ * 由 AI 估計的二維高度矩陣（rows × cols，北→南、西→東）以雙三次內插與高度點 RBF 校正生成地形網格。
+ * @returns {{w:number,h:number,data:Float32Array,min:number,max:number}}
+ */
+export function solveFromGrid(grid, spots, W, H, longSide = 220, smooth = 2) {
+  if (!Array.isArray(grid) || grid.length < 3 || !Array.isArray(grid[0]) || grid[0].length < 3) {
+    throw new Error('無效的高度網格資料');
+  }
+  const rows = grid.length;
+  const cols = grid[0].length;
+  const src = new Float64Array(rows * cols);
+  let gmin = Infinity, gmax = -Infinity;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const v = Number(grid[r]?.[c]);
+      const val = Number.isFinite(v) ? v : 0;
+      src[r * cols + c] = val;
+      if (val < gmin) gmin = val;
+      if (val > gmax) gmax = val;
+    }
+  }
+  const get = (r, c) => {
+    const rr = Math.max(0, Math.min(rows - 1, r));
+    const cc = Math.max(0, Math.min(cols - 1, c));
+    return src[rr * cols + cc];
+  };
+
+  let gw, gh;
+  if (W >= H) { gw = longSide; gh = Math.max(2, Math.round((longSide * H) / W)); }
+  else { gh = longSide; gw = Math.max(2, Math.round((longSide * W) / H)); }
+
+  let u = new Float32Array(gw * gh);
+  for (let y = 0; y < gh; y++) {
+    const sy = gh > 1 ? (y * (rows - 1)) / (gh - 1) : 0;
+    const r0 = Math.floor(sy);
+    const fy = sy - r0;
+    for (let x = 0; x < gw; x++) {
+      const sx = gw > 1 ? (x * (cols - 1)) / (gw - 1) : 0;
+      const c0 = Math.floor(sx);
+      const fx = sx - c0;
+      const v0 = cubicInterp(get(r0 - 1, c0 - 1), get(r0 - 1, c0), get(r0 - 1, c0 + 1), get(r0 - 1, c0 + 2), fx);
+      const v1 = cubicInterp(get(r0, c0 - 1), get(r0, c0), get(r0, c0 + 1), get(r0, c0 + 2), fx);
+      const v2 = cubicInterp(get(r0 + 1, c0 - 1), get(r0 + 1, c0), get(r0 + 1, c0 + 1), get(r0 + 1, c0 + 2), fx);
+      const v3 = cubicInterp(get(r0 + 2, c0 - 1), get(r0 + 2, c0), get(r0 + 2, c0 + 1), get(r0 + 2, c0 + 2), fx);
+      u[y * gw + x] = cubicInterp(v0, v1, v2, v3, fy);
+    }
+  }
+
+  // 以高斯 RBF 殘差校正高度點，使山頂精準對齊標示高度（同時排除異常值）
+  const range = Math.max(10, gmax - gmin);
+  if (spots && spots.length && W > 1 && H > 1) {
+    const sigma = Math.max(4, longSide * 0.05);
+    const inv2s2 = 1 / (2 * sigma * sigma);
+    const fx = (gw - 1) / (W - 1);
+    const fy = (gh - 1) / (H - 1);
+    const validSpots = [];
+    for (const s of spots) {
+      const sx = Math.max(0, Math.min(gw - 1, Math.round(s.x * fx)));
+      const sy = Math.max(0, Math.min(gh - 1, Math.round(s.y * fy)));
+      const cur = u[sy * gw + sx];
+      const delta = s.h - cur;
+      if (Math.abs(delta) <= range * 3 && Number.isFinite(s.h)) {
+        validSpots.push({ x: s.x * fx, y: s.y * fy, delta });
+      }
+    }
+    if (validSpots.length) {
+      const rad = Math.ceil(sigma * 3);
+      for (const sp of validSpots) {
+        const y0 = Math.max(0, Math.floor(sp.y - rad));
+        const y1 = Math.min(gh - 1, Math.ceil(sp.y + rad));
+        const x0 = Math.max(0, Math.floor(sp.x - rad));
+        const x1 = Math.min(gw - 1, Math.ceil(sp.x + rad));
+        for (let y = y0; y <= y1; y++) {
+          for (let x = x0; x <= x1; x++) {
+            const d2 = (x - sp.x) ** 2 + (y - sp.y) ** 2;
+            u[y * gw + x] += sp.delta * Math.exp(-d2 * inv2s2);
+          }
+        }
+      }
+    }
+  }
+
+  if (smooth > 0) u = blur(u, gw, gh, smooth);
+
+  let min = Infinity, max = -Infinity;
+  for (let i = 0; i < u.length; i++) { if (u[i] < min) min = u[i]; if (u[i] > max) max = u[i]; }
+  return { w: gw, h: gh, data: u, min, max };
+}
+
 // ---------------------------------------------------------------- 示範地形
 const g = (u, v, cx, cy, s) => Math.exp(-((u - cx) ** 2 + ((v - cy) * 0.75) ** 2) / (2 * s * s));
 

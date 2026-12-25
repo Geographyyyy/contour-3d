@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-HK">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>等高線變 3D｜立體地形學習工具</title>
+  <meta name="description" content="拍下等高線地圖，即時變成可轉動的 3D 立體地形，幫助同學理解等高線、剖面圖及通視度。">
+  <link rel="stylesheet" href="style.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🏔️</text></svg>">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header class="top">
+    <h1>🏔️ 等高線變 3D</h1>
+    <p>拍下任何等高線地圖 → 標記高度 → 立即變成<b>可轉動的立體地形</b>，從不同方向觀察，看懂地形、解答地圖題！</p>
+  </header>
+
+  <main>
+    <!-- 1. 載入 -->
+    <section class="card" id="sec1">
+      <h2><span class="num">1</span>載入地圖</h2>
+      <div class="btnrow">
+        <label class="btn primary">📷 拍照<input type="file" id="fileCam" accept="image/*" capture="environment" hidden></label>
+        <label class="btn">🖼️ 選擇相片<input type="file" id="fileImg" accept="image/*" hidden></label>
+        <span class="or">或試玩示範地形：</span>
+        <select id="demoSel"></select>
+        <button class="btn" id="demoBtn">▶ 載入示範</button>
+      </div>
+      <p class="tip">📌 拍照時請<b>垂直對準</b>地圖、光線平均，只拍需要的範圍（可先用手機裁剪）。系統假設地圖<b>上方為北</b>。</p>
+      <div id="demoDesc" class="demo-desc hidden"></div>
+    </section>
+
+    <div class="workspace">
+      <!-- 2. 標記 -->
+      <section class="card" id="sec2">
+        <h2><span class="num">2</span>標記等高線高度</h2>
+        <div class="tools" id="tools">
+          <button data-tool="label" class="tool active">🖱️ 點選等高線</button>
+          <button data-tool="spot" class="tool">▲ 高度點</button>
+          <button data-tool="pen" class="tool">✏️ 描線</button>
+          <button data-tool="erase" class="tool">🧽 擦除</button>
+          <button data-tool="profile" class="tool">📏 剖面 A→B</button>
+        </div>
+        <div id="hint" class="hint"></div>
+        <div class="mapwrap" id="mapwrap">
+          <canvas id="map" width="10" height="10"></canvas>
+          <div class="empty" id="mapEmpty">請先拍照、選擇相片或載入示範地形</div>
+        </div>
+        <div class="row small">
+          <button class="btn sm" id="zoomOut" title="縮小">－</button>
+          <span id="zoomTxt">100%</span>
+          <button class="btn sm" id="zoomIn" title="放大">＋</button>
+          <button class="btn sm" id="undoBtn">↶ 復原</button>
+          <button class="btn sm" id="clearBtn">🗑️ 清除標記</button>
+          <span id="stats" class="stats"></span>
+        </div>
+        <details class="settings">
+          <summary>⚙️ 進階設定</summary>
+          <div class="grid2">
+            <label>等高距（米）<input type="number" id="interval" value="20" min="1"></label>
+            <label>描線高度（米）<input type="number" id="penH" placeholder="例如 100"></label>
+            <label>線條顏色
+              <select id="lineColor">
+                <option value="dark">深色／黑色線</option>
+                <option value="brown">棕色線（地形圖）</option>
+              </select>
+            </label>
+            <label>偵測靈敏度<input type="range" id="sens" min="4" max="60" value="40"></label>
+            <label class="chk"><input type="checkbox" id="showDet" checked> 顯示偵測到的線（紅色）</label>
+            <label>地圖實際闊度（公里，可選）<input type="number" id="realW" placeholder="例如 2" step="0.1" min="0"></label>
+            <label>3D 精細度
+              <select id="quality">
+                <option value="140">快速</option>
+                <option value="220" selected>標準</option>
+                <option value="320">精細</option>
+              </select>
+            </label>
+            <label>平滑程度<input type="range" id="smooth" min="0" max="6" value="2"></label>
+          </div>
+          <p class="tip">「地圖實際闊度」：例如 1:20 000 地圖上 10 厘米闊 ＝ 2 公里。填寫後剖面圖會顯示真實距離及坡度，3D 的 1× 即真實比例。</p>
+        </details>
+        <button class="btn big primary" id="genBtn">🏔️ 生成 3D 地形</button>
+      </section>
+
+      <!-- 3. 3D -->
+      <section class="card" id="sec3">
+        <h2><span class="num">3</span>立體地形 <small>（拖動轉動・雙指／滾輪縮放）</small></h2>
+        <div class="view3d" id="view3d">
+          <div class="empty" id="viewEmpty">標記高度後按「生成 3D 地形」</div>
+          <div id="tooltip" class="tooltip hidden"></div>
+          <div id="legend" class="legend hidden"></div>
+        </div>
+        <div class="views">
+          <button class="btn sm" data-view="default">🎯 重設</button>
+          <button class="btn sm" data-view="top">⬇️ 俯視</button>
+          <button class="btn sm" data-view="N">從北面看</button>
+          <button class="btn sm" data-view="S">從南面看</button>
+          <button class="btn sm" data-view="E">從東面看</button>
+          <button class="btn sm" data-view="W">從西面看</button>
+        </div>
+        <div class="grid2">
+          <label>垂直誇大 <b id="exTxt">1.0×</b><input type="range" id="exag" min="0.3" max="6" step="0.1" value="1"></label>
+          <label>表面顯示
+            <select id="surface">
+              <option value="hyps">分層設色＋等高線</option>
+              <option value="photoContour">原圖＋生成等高線</option>
+              <option value="photo">原圖</option>
+              <option value="plain">純色＋等高線</option>
+            </select>
+          </label>
+        </div>
+        <div class="row small">
+          <label class="chk"><input type="checkbox" id="autoRot"> 自動旋轉</label>
+          <button class="btn sm" id="shotBtn">📸 下載截圖</button>
+        </div>
+        <p class="tip">💡 點擊 3D 地形任何位置，可顯示該處的估計高度。</p>
+      </section>
+    </div>
+
+    <!-- 4. 剖面 -->
+    <section class="card" id="sec4">
+      <h2><span class="num">4</span>剖面圖及通視度</h2>
+      <canvas id="profile"></canvas>
+      <div id="profInfo" class="profinfo"></div>
+    </section>
+
+    <!-- 小貼士 -->
+    <section class="card">
+      <h2>📘 看懂等高線小貼士</h2>
+      <div class="tipgrid">
+        <div><h3>等高線是甚麼？</h3><p>把<b>高度相同</b>的地點連起來的線。相鄰兩條線的高度差叫<b>等高距</b>（例如 20 米）。</p></div>
+        <div><h3>疏密 → 坡度</h3><p>等高線<b>密</b> → <b>陡坡</b>；<b>疏</b> → <b>緩坡</b>；多條線<b>重疊</b> → <b>陡崖</b>。</p></div>
+        <div><h3>環形 → 山峰</h3><p>一圈圈<b>封閉</b>的等高線，中心最高 → <b>山峰</b>。兩個山峰之間較低處 → <b>鞍部</b>。</p></div>
+        <div><h3>V 字形 → 山脊／山谷</h3><p>V 尖<b>指向高處</b> → <b>山谷</b>（河流由高處流向低處）；V 尖<b>指向低處</b> → <b>山脊</b>。</p></div>
+        <div><h3>凹坡與凸坡</h3><p><b>上密下疏 → 凹坡</b>（山頂看得見山腳）；<b>上疏下密 → 凸坡</b>（山頂看不見山腳）。</p></div>
+        <div><h3>通視度題目</h3><p>畫出 A 至 B 的剖面圖，連接 A、B 兩點；若中間<b>有地形高於這條視線</b>，兩點便<b>不能互相看見</b>。</p></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 高度輸入對話框 -->
+  <div id="dlg" class="dlg hidden">
+    <div class="dlg-box">
+      <div id="dlgTitle" class="dlg-title"></div>
+      <div class="dlg-row">
+        <button class="btn" id="dlgMinus">－等高距</button>
+        <input type="number" id="dlgInput" inputmode="decimal">
+        <span>米</span>
+        <button class="btn" id="dlgPlus">＋等高距</button>
+      </div>
+      <div class="dlg-row">
+        <button class="btn" id="dlgCancel">取消</button>
+        <button class="btn primary" id="dlgOk">確定</button>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <footer>等高線變 3D・地理科學習工具・所有運算均在你的裝置上進行，相片不會上載。</footer>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -86,8 +86,7 @@ async function getOcrWorker() {
       logger: (m) => { if (ocrLogger) ocrLogger(m); },
     });
     await worker.setParameters({
-      tessedit_pageseg_mode: '11', // SPARSE_TEXT：適合散落各地圖位置的數字
-      tessedit_char_whitelist: '0123456789.',
+      tessedit_pageseg_mode: '11', // SPARSE_TEXT：適合散落各地圖位置的數字（不設純數字白名單，避免把「米／公里」強行扭曲成數字或丟失千位逗號）
     });
     return worker;
   })().catch((err) => {
@@ -136,6 +135,51 @@ function emptyReadResult(error = null) {
   };
 }
 
+/** 合併同一行相鄰文字框（例如「2,000」與「米」合成單一完整缺口框） */
+function mergeTextBoxes(boxes) {
+  const merged = boxes.map((b) => ({ ...b }));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < merged.length; i++) {
+      for (let j = i + 1; j < merged.length; j++) {
+        const a = merged[i], b = merged[j];
+        const ha = a.y1 - a.y0, hb = b.y1 - b.y0;
+        const h = Math.max(ha, hb, 8);
+        const yOverlap = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+        const xGap = Math.max(a.x0 - b.x1, b.x0 - a.x1);
+        if (yOverlap >= -h * 0.2 && xGap <= h * 1.6) {
+          a.x0 = Math.min(a.x0, b.x0);
+          a.y0 = Math.min(a.y0, b.y0);
+          a.x1 = Math.max(a.x1, b.x1);
+          a.y1 = Math.max(a.y1, b.y1);
+          merged.splice(j, 1);
+          changed = true;
+          break;
+        }
+      }
+      if (changed) break;
+    }
+  }
+  return merged;
+}
+
+/** 從 OCR 詞彙中安全抽出海拔數值（支援千位逗號如 2,000 及尾隨單位 m/米，排除 H1/H2 等編號） */
+function parseElevationWord(rawText) {
+  const s = (rawText || '').trim();
+  if (!s) return null;
+  // 若以英文字母開頭（如 H1, H2, A1, P2, N）→ 地點代號，不是海拔數字
+  if (/^[A-Za-z]/.test(s)) return null;
+  // 去掉結尾常見單位或符號（m, M, 米, °）
+  const cleaned = s.replace(/[mM米°]+$/, '').replace(/^[~≈▲△]+/, '').trim();
+  // 嚴格匹配純數字或標準千位逗號格式（2,000 / 1,500 / 500 / 123.5）
+  if (!/^(\d{1,3}(?:,\d{3})+|\d{1,4}(?:\.\d)?)$/.test(cleaned)) return null;
+  const val = parseFloat(cleaned.replace(/,/g, ''));
+  if (!Number.isFinite(val) || val < 0 || val > 8850) return null;
+  if (val === 10000 || val === 20000 || val === 50000) return null;
+  return val;
+}
+
 export async function readWithOCR(canvas, onProgress, abortSignal) {
   if (abortSignal?.aborted) return emptyReadResult('已跳過文字辨識');
 
@@ -174,8 +218,8 @@ export async function readWithOCR(canvas, onProgress, abortSignal) {
 
     const { res, scaleBackX, scaleBackY } = await Promise.race([runPromise, guardPromise]);
     const words = res?.data?.words || [];
-    const textBoxes = [];
-    const labels = [];
+    const rawBoxes = [];
+    const allWords = [];
 
     for (const w of words) {
       const bb = w.bbox;
@@ -186,26 +230,66 @@ export async function readWithOCR(canvas, onProgress, abortSignal) {
       const y1 = bb.y1 * scaleBackY;
       const bw = x1 - x0;
       const bh = y1 - y0;
-      if (bw <= 0 || bh <= 0 || bw > W * 0.14 || bh > H * 0.14) continue;
-
-      if ((w.confidence || 0) >= 30) {
-        textBoxes.push({ x0, y0, x1, y1 });
+      if (bw <= 0 || bh <= 0 || bw > W * 0.22 || bh > H * 0.14) continue;
+      if ((w.confidence || 0) >= 20) {
+        rawBoxes.push({ x0, y0, x1, y1 });
       }
-      const txt = (w.text || '').trim().replace(/,/g, '');
-      if (!/^\d{1,4}(\.\d)?$/.test(txt)) continue;
-      if ((w.confidence || 0) < 45) continue;
-      const val = parseFloat(txt);
-      if (!Number.isFinite(val) || val < 0 || val > 8850) continue;
-      // 排除疑似比例尺數字
-      if (val === 10000 || val === 20000 || val === 50000) continue;
+      allWords.push({
+        x0, y0, x1, y1,
+        cx: (x0 + x1) * 0.5,
+        cy: (y0 + y1) * 0.5,
+        bh,
+        text: (w.text || '').trim(),
+        conf: w.confidence || 0,
+      });
+    }
 
+    const textBoxes = mergeTextBoxes(rawBoxes);
+
+    // 辨識可能屬於比例尺的區域（例如底部／角落出現 km / 公里，或 "0" 橫向鄰近 "100"/"50"/"10"/"1"/"2"）
+    const scaleWords = allWords.filter((w) => /km|公里|scale|比例/i.test(w.text));
+    const isNearScaleBar = (w, val) => {
+      for (const sw of scaleWords) {
+        if (Math.abs(sw.cy - w.cy) < Math.max(w.bh, sw.bh) * 2.2 && Math.abs(sw.cx - w.cx) < W * 0.30) {
+          return true;
+        }
+      }
+      // 底部或頂部 24% 邊緣出現「0」且同一水平行附近另有整數（如比例尺 0  100 公里，其中文「公里」在 eng OCR 中未必能辨識）
+      const inEdgeBand = w.cy > H * 0.74 || w.cy < H * 0.14;
+      if (inEdgeBand && val === 0) {
+        for (const other of allWords) {
+          if (other === w) continue;
+          const ov = parseElevationWord(other.text);
+          if (ov != null && ov > 0 && Math.abs(other.cy - w.cy) < Math.max(w.bh, other.bh) * 1.6 && other.cx > w.cx && other.cx - w.cx < W * 0.30) {
+            return true;
+          }
+        }
+      }
+      if (inEdgeBand && val > 0) {
+        for (const other of allWords) {
+          if (other === w) continue;
+          const ov = parseElevationWord(other.text);
+          if (ov === 0 && Math.abs(other.cy - w.cy) < Math.max(w.bh, other.bh) * 1.6 && w.cx > other.cx && w.cx - other.cx < W * 0.30) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+
+    const labels = [];
+    for (const w of allWords) {
+      if (w.conf < 40) continue;
+      const val = parseElevationWord(w.text);
+      if (val == null) continue;
+      if (isNearScaleBar(w, val)) continue;
       const kind = Math.abs(val % 5) > 1e-6 ? 'spot' : 'contour';
       labels.push({
-        x: (x0 + x1) * 0.5,
-        y: (y0 + y1) * 0.5,
+        x: w.cx,
+        y: w.cy,
         value: val,
         kind,
-        text: txt,
+        text: w.text,
       });
     }
 

@@ -27,8 +27,11 @@ export function buildConstraints(labels, W, H, spots, gw, gh) {
   }
   for (const s of spots) {
     const cx = Math.round(s.x * fx), cy = Math.round(s.y * fy);
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
+    const r = s.rad ? Math.max(1, Math.round(s.rad * fx)) : 1;
+    const r2 = r * r;
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (r > 1 && dx * dx + dy * dy > r2) continue;
         const xx = cx + dx, yy = cy + dy;
         if (xx < 0 || yy < 0 || xx >= gw || yy >= gh) continue;
         const c = yy * gw + xx;

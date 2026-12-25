@@ -1,12 +1,22 @@
 // auto.js — 自動判讀等高線（不需人手輸入）
-// 流程：自動判斷線條顏色 → 偵測線條 → 移除外框與方格線 → 遮罩文字區 → 去雜訊 → 骨架化
-//       → 剪除毛刺 → 自動接駁斷線（含文字缺口）→ 區域分割 → 區域–等高線關係圖
-//       → IVT（介值定理）高度推算（等高距推斷、離群值過濾、最短路徑鎖定、逐層傳播）
-//       → 山頂／窪地自動補點
+// 流程：排除紅／藍標註線 → 自動判斷線色 → 偵測線條 → 移除外框、方格網及任意傾角直線（如剖面線 H1-H2）
+//       → 自動偵測並遮罩文字區 → 去雜訊 → 骨架化 → 剪除毛刺 → 寬文字缺口曲線接駁（不跨線）
+//       → 區域分割 → 區域–等高線關係圖 → IVT（介值定理）高度推算（支援 1..1000m 等高距）
+//       → 圓滑山頂／台地高度點
 
 const UNV = -0x7fffffff;
 
-/** 自動判斷地圖等高線為棕色線或深色／黑色線 */
+/** 判斷是否為鮮紅色／洋紅標註線（如紅筆剖面線 H1—H2、箭頭），區別於棕色等高線 */
+function isRedAnnotation(r, g, b) {
+  return r > 95 && (r - g) > 32 && (r - b) > 32 && (r - g) > 1.5 * Math.max(8, g - b);
+}
+
+/** 判斷是否為鮮藍色線（如河流、水體線、藍色方格線） */
+function isBlueAnnotation(r, g, b) {
+  return b > 85 && (b - r) > 38 && (b - g) > 16;
+}
+
+/** 自動判斷地圖等高線為棕色線或深色／黑色線（排除紅／藍標註干擾） */
 export function autoDetectColor(photoData, W, H) {
   const d = photoData.data;
   const n = W * H;
@@ -16,35 +26,62 @@ export function autoDetectColor(photoData, W, H) {
   for (let i = 0; i < n; i += step) {
     const j = i * 4;
     const r = d[j], g = d[j + 1], b = d[j + 2];
+    if (isRedAnnotation(r, g, b) || isBlueAnnotation(r, g, b)) continue;
     bScores.push((r - b) - 0.5 * Math.max(0, g - r));
     lumas.push(0.299 * r + 0.587 * g + 0.114 * b);
   }
+  if (!bScores.length) return 'dark';
   const medB = median(bScores);
   const medL = median(lumas);
   let brownCount = 0;
   for (let k = 0; k < bScores.length; k++) {
-    if (bScores[k] - medB > 28 && lumas[k] < medL - 8) brownCount++;
+    if (bScores[k] - medB > 30 && lumas[k] < medL - 10) brownCount++;
   }
-  return brownCount / Math.max(1, bScores.length) > 0.0035 ? 'brown' : 'dark';
+  return brownCount / bScores.length > 0.004 ? 'brown' : 'dark';
 }
 
-/** 偵測等高線遮罩（支援 auto / brown / dark），回傳 { mask, usedColor } */
+/** 偵測等高線遮罩（支援 auto / brown / dark），並排除紅色剖面線／標註線 */
 export function detectLines(photoData, W, H, colorMode = 'auto', sens = 40) {
   const usedColor = colorMode === 'auto' ? autoDetectColor(photoData, W, H) : colorMode;
   const n = W * H, d = photoData.data;
   const f = new Float32Array(n);
+  const red = new Uint8Array(n);
+  const blue = new Uint8Array(n);
   const brown = usedColor === 'brown';
+
   for (let i = 0, j = 0; i < n; i++, j += 4) {
     const r = d[j], g = d[j + 1], b = d[j + 2];
+    if (isRedAnnotation(r, g, b)) red[i] = 1;
+    else if (isBlueAnnotation(r, g, b)) blue[i] = 1;
     if (brown) {
       const warmth = Math.max(0, (r - b) - 0.4 * Math.max(0, g - r));
       const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-      // 棕色線既有暖色差亦比紙底暗，避免抓到淺橙色區塊
       f[i] = 255 - 1.8 * warmth - (luma < 170 ? (170 - luma) * 0.25 : 0);
     } else {
       f[i] = 0.299 * r + 0.587 * g + 0.114 * b;
     }
   }
+
+  // 把鮮紅標註線外擴 1 像素（只擴展至帶微紅邊緣的像素），徹底清走紅線抗鋸齒邊緣
+  const skip = new Uint8Array(n);
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (blue[i]) { skip[i] = 1; continue; }
+      if (!red[i]) continue;
+      skip[i] = 1;
+      for (let dy = -1; dy <= 1; dy++) {
+        const yy = y + dy; if (yy < 0 || yy >= H) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx; if (xx < 0 || xx >= W) continue;
+          const k = yy * W + xx;
+          const j = k * 4;
+          if ((d[j] - d[j + 1]) > 14) skip[k] = 1;
+        }
+      }
+    }
+  }
+
   // 積分圖 → 自適應閾值（應付相片光暗不均）
   const W1 = W + 1, I = new Float64Array(W1 * (H + 1));
   for (let y = 0; y < H; y++) {
@@ -60,13 +97,15 @@ export function detectLines(photoData, W, H, colorMode = 'auto', sens = 40) {
   for (let y = 0; y < H; y++) {
     const y0 = Math.max(0, y - R), y1 = Math.min(H, y + R + 1);
     for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      if (skip[i]) continue;
       const x0 = Math.max(0, x - R), x1 = Math.min(W, x + R + 1);
       const sum = I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0];
       const mean = sum / ((y1 - y0) * (x1 - x0));
-      mask[y * W + x] = f[y * W + x] < mean - C ? 1 : 0;
+      mask[i] = f[i] < mean - C ? 1 : 0;
     }
   }
-  removeSmall(mask, W, H, 20);
+  removeSmall(mask, W, H, 12);
   return { mask, usedColor };
 }
 
@@ -100,7 +139,7 @@ function removeSmall(m, W, H, minSize) {
   for (let i = 0; i < m.length; i++) if (id[i] >= 0 && sizes[id[i]] < minSize) m[i] = 0;
 }
 
-/** 移除地圖外框線與貫穿地圖的直線方格網，回傳偵測到的內側邊框範圍 */
+/** 步驟 1：移除水平／垂直外框線與方格網 */
 function stripFramesAndGrid(m, W, H) {
   const rowCov = new Float32Array(H);
   const colCov = new Float32Array(W);
@@ -115,8 +154,8 @@ function stripFramesAndGrid(m, W, H) {
     for (let y = 0; y < H; y++) c += m[y * W + x];
     colCov[x] = c / H;
   }
-  const marginY = Math.max(4, Math.round(H * 0.06));
-  const marginX = Math.max(4, Math.round(W * 0.06));
+  const marginY = Math.max(4, Math.round(H * 0.08));
+  const marginX = Math.max(4, Math.round(W * 0.08));
   const frameRows = [];
   const frameCols = [];
   const minRunW = Math.round(W * 0.20);
@@ -126,11 +165,10 @@ function stripFramesAndGrid(m, W, H) {
     let x = 0;
     while (x < W) {
       if (!m[y * W + x]) { x++; continue; }
-      let end = x;
-      let gap = 0;
+      let end = x, gap = 0;
       for (let xx = x; xx < W; xx++) {
         if (m[y * W + xx]) { end = xx; gap = 0; }
-        else if (++gap > 2) break;
+        else if (++gap > 3) break;
       }
       if (end - x + 1 >= minRunW) {
         for (let xx = x; xx <= end; xx++) {
@@ -147,11 +185,10 @@ function stripFramesAndGrid(m, W, H) {
     let y = 0;
     while (y < H) {
       if (!m[y * W + x]) { y++; continue; }
-      let end = y;
-      let gap = 0;
+      let end = y, gap = 0;
       for (let yy = y; yy < H; yy++) {
         if (m[yy * W + x]) { end = yy; gap = 0; }
-        else if (++gap > 2) break;
+        else if (++gap > 3) break;
       }
       if (end - y + 1 >= minRunH) {
         for (let yy = y; yy <= end; yy++) {
@@ -167,11 +204,11 @@ function stripFramesAndGrid(m, W, H) {
 
   for (let y = 0; y < H; y++) {
     const isMargin = y < marginY || y >= H - marginY;
-    if ((isMargin && rowCov[y] > 0.50) || (!isMargin && rowCov[y] > 0.68)) frameRows.push(y);
+    if ((isMargin && rowCov[y] > 0.45) || (!isMargin && rowCov[y] > 0.65)) frameRows.push(y);
   }
   for (let x = 0; x < W; x++) {
     const isMargin = x < marginX || x >= W - marginX;
-    if ((isMargin && colCov[x] > 0.50) || (!isMargin && colCov[x] > 0.68)) frameCols.push(x);
+    if ((isMargin && colCov[x] > 0.45) || (!isMargin && colCov[x] > 0.65)) frameCols.push(x);
   }
 
   let top = -1, bottom = -1, left = -1, right = -1;
@@ -185,12 +222,329 @@ function stripFramesAndGrid(m, W, H) {
     if (x < marginX) left = Math.max(left, x);
     if (x >= W - marginX) right = right < 0 ? x : Math.min(right, x);
   }
-  // 清除外框線外側的雜訊像素，避免框外殘留線段干擾區域分割
   if (top >= 0) for (let y = 0; y <= top; y++) for (let x = 0; x < W; x++) m[y * W + x] = 0;
   if (bottom >= 0) for (let y = bottom; y < H; y++) for (let x = 0; x < W; x++) m[y * W + x] = 0;
   if (left >= 0) for (let y = 0; y < H; y++) for (let x = 0; x <= left; x++) m[y * W + x] = 0;
   if (right >= 0) for (let y = 0; y < H; y++) for (let x = right; x < W; x++) m[y * W + x] = 0;
   return { top, bottom, left, right, stripped: frameRows.length + frameCols.length };
+}
+
+/**
+ * 步驟 2：任意傾角直線移除（Hough 變換）
+ * 專門移除手機輕微歪斜拍到的：
+ *   1) 穿過多條等高線的剖面線（H1—H2、A—B）或方格線（判定：垂直方向有多個交叉）
+ *   2) 虛線投影線（判定：同一直線上有多段等距短線）
+ *   3) 傾斜紙張邊緣／地圖外框（判定：位於畫面最外圍 10% 邊界內）
+ * 注意：單純的直線型均勻斜坡等高線既無交叉、非虛線、亦不在最外邊界，不會被誤刪。
+ */
+function stripTiltedStraightLines(m, W, H, frameBox) {
+  const pts = [];
+  const n = W * H;
+  // 取樣線條像素以加速 Hough 累積（約 <= 16,000 點）
+  let total = 0;
+  for (let i = 0; i < n; i++) total += m[i];
+  if (total < 60) return 0;
+  const stride = Math.max(1, Math.floor(total / 14000));
+  let seen = 0;
+  for (let y = 0; y < H; y++) {
+    const off = y * W;
+    for (let x = 0; x < W; x++) {
+      if (!m[off + x]) continue;
+      if (seen++ % stride === 0) pts.push(x, y);
+    }
+  }
+  const nPts = pts.length >> 1;
+  const diag = Math.ceil(Math.hypot(W, H));
+  const rhoStep = 2;
+  const nRho = Math.ceil((2 * diag) / rhoStep) + 1;
+  const nAng = 180;
+  const cosT = new Float32Array(nAng);
+  const sinT = new Float32Array(nAng);
+  for (let a = 0; a < nAng; a++) {
+    const rad = (a * Math.PI) / 180;
+    cosT[a] = Math.cos(rad);
+    sinT[a] = Math.sin(rad);
+  }
+  const acc = new Int32Array(nAng * nRho);
+  for (let p = 0; p < nPts; p++) {
+    const x = pts[p * 2], y = pts[p * 2 + 1];
+    for (let a = 0; a < nAng; a++) {
+      const rIdx = Math.round((x * cosT[a] + y * sinT[a] + diag) / rhoStep);
+      acc[a * nRho + rIdx]++;
+    }
+  }
+
+  const minSide = Math.min(W, H);
+  const minVotes = Math.max(24, Math.round((0.18 * minSide) / stride));
+  const peaks = [];
+  for (let a = 0; a < nAng; a++) {
+    const off = a * nRho;
+    for (let r = 1; r < nRho - 1; r++) {
+      const v = acc[off + r];
+      if (v < minVotes) continue;
+      if (v < acc[off + r - 1] || v < acc[off + r + 1]) continue;
+      const aPrev = ((a + nAng - 1) % nAng) * nRho;
+      const aNext = ((a + 1) % nAng) * nRho;
+      if (v < acc[aPrev + r] || v < acc[aNext + r]) continue;
+      peaks.push({ a, r, v });
+    }
+  }
+  peaks.sort((p, q) => q.v - p.v);
+
+  // 非極大值抑制，取最多 16 條主要直線候選
+  const selected = [];
+  for (const pk of peaks) {
+    let dup = false;
+    for (const s of selected) {
+      let da = Math.abs(pk.a - s.a);
+      if (da > 90) da = 180 - da;
+      const dr = Math.abs(pk.r - s.r) * rhoStep;
+      if (da <= 5 && dr <= 14) { dup = true; break; }
+    }
+    if (!dup) {
+      selected.push(pk);
+      if (selected.length >= 16) break;
+    }
+  }
+
+  let removedCount = 0;
+  const marginX = Math.round(W * 0.10);
+  const marginY = Math.round(H * 0.10);
+
+  for (const pk of selected) {
+    const c = cosT[pk.a], s = sinT[pk.a];
+    const rho = pk.r * rhoStep - diag;
+    // 直線方程 x*c + y*s = rho，切線方向 (-s, c)，法線方向 (c, s)
+    const tx = -s, ty = c;
+    // 找直線與圖像矩形的交點區間
+    const tVals = [];
+    const x0 = rho * c, y0 = rho * s;
+    if (Math.abs(tx) > 1e-6) {
+      for (const bx of [0, W - 1]) {
+        const t = (bx - x0) / tx;
+        const y = y0 + t * ty;
+        if (y >= -0.5 && y <= H - 0.5) tVals.push(t);
+      }
+    }
+    if (Math.abs(ty) > 1e-6) {
+      for (const by of [0, H - 1]) {
+        const t = (by - y0) / ty;
+        const x = x0 + t * tx;
+        if (x >= -0.5 && x <= W - 0.5) tVals.push(t);
+      }
+    }
+    if (tVals.length < 2) continue;
+    const tMin = Math.min(...tVals), tMax = Math.max(...tVals);
+    const len = Math.floor(tMax - tMin);
+    if (len < minSide * 0.25) continue;
+
+    const onLine = new Uint8Array(len + 1);
+    const sidePos = new Uint8Array(len + 1);
+    const sideNeg = new Uint8Array(len + 1);
+    const farPos = new Uint8Array(len + 1);
+    const farNeg = new Uint8Array(len + 1);
+    for (let k = 0; k <= len; k++) {
+      const px = x0 + (tMin + k) * tx;
+      const py = y0 + (tMin + k) * ty;
+      for (let off = -2; off <= 2; off++) {
+        const xx = Math.round(px + off * c);
+        const yy = Math.round(py + off * s);
+        if (xx >= 0 && xx < W && yy >= 0 && yy < H && m[yy * W + xx]) { onLine[k] = 1; break; }
+      }
+      for (const off of [5, 6, 7]) {
+        const xp = Math.round(px + off * c), yp = Math.round(py + off * s);
+        if (xp >= 0 && xp < W && yp >= 0 && yp < H && m[yp * W + xp]) sidePos[k] = 1;
+        const xn = Math.round(px - off * c), yn = Math.round(py - off * s);
+        if (xn >= 0 && xn < W && yn >= 0 && yn < H && m[yn * W + xn]) sideNeg[k] = 1;
+      }
+      for (const off of [13, 15, 17]) {
+        const xp = Math.round(px + off * c), yp = Math.round(py + off * s);
+        if (xp >= 0 && xp < W && yp >= 0 && yp < H && m[yp * W + xp]) farPos[k] = 1;
+        const xn = Math.round(px - off * c), yn = Math.round(py - off * s);
+        if (xn >= 0 && xn < W && yn >= 0 && yn < H && m[yn * W + xn]) farNeg[k] = 1;
+      }
+    }
+
+    // 找出沿直線上的連續區段（容許虛線間隙 <= 16px）
+    let k = 0;
+    while (k <= len) {
+      if (!onLine[k]) { k++; continue; }
+      const start = k;
+      let end = k, gap = 0, active = 0, dashes = 1, inDash = true, shortDashes = 0, curDashLen = 0;
+      for (let kk = k; kk <= len; kk++) {
+        if (onLine[kk]) {
+          active++;
+          end = kk;
+          if (!inDash) { dashes++; inDash = true; curDashLen = 1; }
+          else curDashLen++;
+          gap = 0;
+        } else {
+          if (inDash) {
+            if (curDashLen >= 3 && curDashLen <= 32) shortDashes++;
+            inDash = false;
+            curDashLen = 0;
+          }
+          if (++gap > 16) break;
+        }
+      }
+      if (inDash && curDashLen >= 3 && curDashLen <= 32) shortDashes++;
+      const spanLen = end - start + 1;
+      if (spanLen >= minSide * 0.25 && active >= minSide * 0.14) {
+        const density = active / spanLen;
+        // 統計與其他等高線的真實交叉數（兩側皆由 5px 延伸至 15px 以外，排除線上的細小文字字元）
+        let crossings = 0;
+        let lastCross = -100;
+        let flankActive = 0;
+        for (let kk = start + 2; kk <= end - 2; kk++) {
+          if (onLine[kk] && (sidePos[kk] || sideNeg[kk])) flankActive++;
+          if (onLine[kk] && sidePos[kk] && sideNeg[kk]) {
+            let hasFarP = false, hasFarN = false;
+            for (let dj = -6; dj <= 6; dj++) {
+              const idx = kk + dj;
+              if (idx < 0 || idx > len) continue;
+              if (farPos[idx]) hasFarP = true;
+              if (farNeg[idx]) hasFarN = true;
+            }
+            if (hasFarP && hasFarN && kk - lastCross >= 14) { crossings++; lastCross = kk; }
+          }
+        }
+        const flankFrac = flankActive / Math.max(1, active);
+        // 判斷是否位於畫面最外圍 10% 邊緣（傾斜紙邊／框線）
+        const mid = (start + end) * 0.5;
+        const mx = x0 + (tMin + mid) * tx;
+        const my = y0 + (tMin + mid) * ty;
+        const sx = x0 + (tMin + start) * tx, sy = y0 + (tMin + start) * ty;
+        const ex = x0 + (tMin + end) * tx, ey = y0 + (tMin + end) * ty;
+        const nearTop = sy < marginY && ey < marginY && my < marginY;
+        const nearBot = sy > H - marginY && ey > H - marginY && my > H - marginY;
+        const nearLeft = sx < marginX && ex < marginX && mx < marginX;
+        const nearRight = sx > W - marginX && ex > W - marginX && mx > W - marginX;
+        const isOuterBorder = (nearTop || nearBot || nearLeft || nearRight) && density > 0.45;
+        const isCrossLine = crossings >= 2 && density > 0.48;
+        // 虛線特徵：多段短劃（<= 22px）、兩側乾淨無字體高度雜訊（flankFrac < 0.16）
+        const isDashedLine = shortDashes >= 5 && dashes >= 6 && density >= 0.22 && density <= 0.78 && flankFrac < 0.16;
+
+        if (isOuterBorder || isCrossLine || isDashedLine) {
+          for (let kk = Math.max(0, start - 2); kk <= Math.min(len, end + 2); kk++) {
+            const px = x0 + (tMin + kk) * tx;
+            const py = y0 + (tMin + kk) * ty;
+            for (let off = -2; off <= 2; off++) {
+              const xx = Math.round(px + off * c);
+              const yy = Math.round(py + off * s);
+              if (xx >= 0 && xx < W && yy >= 0 && yy < H) m[yy * W + xx] = 0;
+            }
+          }
+          // 若為傾斜外框，清除外框外側的殘留桌面／紙邊雜訊
+          if (isOuterBorder && spanLen >= minSide * 0.45) {
+            if (nearTop) {
+              frameBox.top = Math.max(frameBox.top, Math.round(Math.max(sy, ey)));
+              for (let x = 0; x < W; x++) {
+                const yLim = Math.round((rho - x * c) / (Math.abs(s) > 1e-4 ? s : 1));
+                if (yLim >= 0 && yLim < marginY + 6) for (let y = 0; y <= yLim; y++) m[y * W + x] = 0;
+              }
+            } else if (nearBot) {
+              frameBox.bottom = frameBox.bottom < 0 ? Math.round(Math.min(sy, ey)) : Math.min(frameBox.bottom, Math.round(Math.min(sy, ey)));
+              for (let x = 0; x < W; x++) {
+                const yLim = Math.round((rho - x * c) / (Math.abs(s) > 1e-4 ? s : 1));
+                if (yLim >= H - marginY - 6 && yLim < H) for (let y = yLim; y < H; y++) m[y * W + x] = 0;
+              }
+            } else if (nearLeft) {
+              frameBox.left = Math.max(frameBox.left, Math.round(Math.max(sx, ex)));
+              for (let y = 0; y < H; y++) {
+                const xLim = Math.round((rho - y * s) / (Math.abs(c) > 1e-4 ? c : 1));
+                if (xLim >= 0 && xLim < marginX + 6) for (let x = 0; x <= xLim; x++) m[y * W + x] = 0;
+              }
+            } else if (nearRight) {
+              frameBox.right = frameBox.right < 0 ? Math.round(Math.min(sx, ex)) : Math.min(frameBox.right, Math.round(Math.min(sx, ex)));
+              for (let y = 0; y < H; y++) {
+                const xLim = Math.round((rho - y * s) / (Math.abs(c) > 1e-4 ? c : 1));
+                if (xLim >= W - marginX - 6 && xLim < W) for (let x = xLim; x < W; x++) m[y * W + x] = 0;
+              }
+            }
+          }
+          removedCount++;
+        }
+      }
+      k = end + 1;
+    }
+  }
+  frameBox.stripped += removedCount;
+  return removedCount;
+}
+
+/** 步驟 3：從遮罩中自動偵測獨立文字字元（如 2,000 米）並聚合成文字框，輔助寬缺口接駁 */
+function detectTextBlobs(m, W, H, minLen) {
+  const L = Math.max(W, H);
+  const { id, sizes, count } = label(W, H, (i) => m[i] === 1, true);
+  const x0 = new Int32Array(count).fill(W);
+  const y0 = new Int32Array(count).fill(H);
+  const x1 = new Int32Array(count).fill(0);
+  const y1 = new Int32Array(count).fill(0);
+  for (let y = 0; y < H; y++) {
+    const off = y * W;
+    for (let x = 0; x < W; x++) {
+      const c = id[off + x];
+      if (c < 0) continue;
+      if (x < x0[c]) x0[c] = x;
+      if (y < y0[c]) y0[c] = y;
+      if (x > x1[c]) x1[c] = x;
+      if (y > y1[c]) y1[c] = y;
+    }
+  }
+  const maxCharDim = Math.round(L * 0.045);
+  const maxCharSize = Math.round(maxCharDim * maxCharDim * 0.85);
+  const chars = [];
+  for (let c = 0; c < count; c++) {
+    const bw = x1[c] - x0[c] + 1;
+    const bh = y1[c] - y0[c] + 1;
+    if (sizes[c] < 6 || sizes[c] > maxCharSize) continue;
+    if (bw > maxCharDim || bh > maxCharDim) continue;
+    if (bw < 2 && bh < 4) continue;
+    chars.push({ c, x0: x0[c], y0: y0[c], x1: x1[c], y1: y1[c], size: sizes[c] });
+  }
+  if (!chars.length) return [];
+
+  // 水平聚合成字詞框（例如 "2", ",", "0", "0", "0", "米" → 單一框）
+  const used = new Uint8Array(chars.length);
+  const boxes = [];
+  const gapX = Math.max(10, Math.round(L * 0.028));
+  const gapY = Math.max(6, Math.round(L * 0.014));
+  for (let i = 0; i < chars.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const grp = [chars[i]];
+    let bx0 = chars[i].x0, by0 = chars[i].y0, bx1 = chars[i].x1, by1 = chars[i].y1;
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (let j = 0; j < chars.length; j++) {
+        if (used[j]) continue;
+        const ch = chars[j];
+        const nearX = ch.x0 <= bx1 + gapX && ch.x1 >= bx0 - gapX;
+        const nearY = ch.y0 <= by1 + gapY && ch.y1 >= by0 - gapY;
+        if (nearX && nearY) {
+          used[j] = 1;
+          grp.push(ch);
+          if (ch.x0 < bx0) bx0 = ch.x0;
+          if (ch.y0 < by0) by0 = ch.y0;
+          if (ch.x1 > bx1) bx1 = ch.x1;
+          if (ch.y1 > by1) by1 = ch.y1;
+          grew = true;
+        }
+      }
+    }
+    if (grp.length >= 2 && (bx1 - bx0) <= L * 0.25 && (by1 - by0) <= L * 0.08) {
+      boxes.push({ x0: bx0, y0: by0, x1: bx1, y1: by1 });
+      const cidSet = new Set(grp.map((g) => g.c));
+      for (let y = by0; y <= by1; y++) {
+        const off = y * W;
+        for (let x = bx0; x <= bx1; x++) {
+          if (cidSet.has(id[off + x])) m[off + x] = 0;
+        }
+      }
+    }
+  }
+  return boxes;
 }
 
 /** 清除文字框區域內的線條，避免數字筆劃干擾拓撲與等高線 */
@@ -306,7 +660,7 @@ function endpoints(sk, W, H) {
     // 沿骨架往回走，求線端切線方向
     const path = new Set([i]);
     let cur = i;
-    for (let s = 0; s < 12; s++) {
+    for (let s = 0; s < 14; s++) {
       const cx = cur % W, cy = (cur / W) | 0;
       let next = -1;
       for (let dy = -1; dy <= 1 && next < 0; dy++) {
@@ -342,42 +696,108 @@ function drawLine(m, W, H, x0, y0, x1, y1, rad = 1.2) {
   }
 }
 
-function segIntersectsBox(x0, y0, x1, y1, b, pad = 6) {
+/** 繪製平滑二次貝茲曲線接駁（適用於略帶彎曲的 U 形文字缺口） */
+function drawQuad(m, W, H, x0, y0, cx, cy, x1, y1, rad = 1.2) {
+  const approxLen = Math.hypot(cx - x0, cy - y0) + Math.hypot(x1 - cx, y1 - cy);
+  const steps = Math.max(2, Math.ceil(approxLen));
+  const r = Math.ceil(rad);
+  for (let s = 0; s <= steps; s++) {
+    const t = s / steps, u = 1 - t;
+    const px = u * u * x0 + 2 * u * t * cx + t * t * x1;
+    const py = u * u * y0 + 2 * u * t * cy + t * t * y1;
+    for (let yy = Math.round(py) - r; yy <= Math.round(py) + r; yy++) {
+      if (yy < 0 || yy >= H) continue;
+      for (let xx = Math.round(px) - r; xx <= Math.round(px) + r; xx++) {
+        if (xx < 0 || xx >= W) continue;
+        if ((xx - px) ** 2 + (yy - py) ** 2 <= rad * rad) m[yy * W + xx] = 1;
+      }
+    }
+  }
+}
+
+function quadControlPoint(A, B) {
+  const vx = B.x - A.x, vy = B.y - A.y, d = Math.hypot(vx, vy);
+  const det = A.dx * (-B.dy) - A.dy * (-B.dx);
+  if (Math.abs(det) > 0.15) {
+    const s = (vx * (-B.dy) - vy * (-B.dx)) / det;
+    const t = (A.dx * vy - A.dy * vx) / det;
+    if (s > 0 && t > 0 && s < d * 0.85 && t < d * 0.85) {
+      return { cx: A.x + A.dx * s, cy: A.y + A.dy * s };
+    }
+  }
+  return { cx: (A.x + B.x) * 0.5, cy: (A.y + B.y) * 0.5 };
+}
+
+function curveHitsMask(m, W, H, x0, y0, cx, cy, x1, y1, compId, compSizes, minLen, cidA, cidB) {
+  const approxLen = Math.hypot(cx - x0, cy - y0) + Math.hypot(x1 - cx, y1 - cy);
+  if (approxLen < 16) return false;
+  const steps = Math.max(8, Math.ceil(approxLen));
+  for (let s = 1; s < steps; s++) {
+    const t = s / steps, u = 1 - t;
+    const fx = u * u * x0 + 2 * u * t * cx + t * t * x1;
+    const fy = u * u * y0 + 2 * u * t * cy + t * t * y1;
+    const d0 = (fx - x0) ** 2 + (fy - y0) ** 2;
+    const d1 = (fx - x1) ** 2 + (fy - y1) ** 2;
+    if (d0 <= 49 || d1 <= 49) continue;
+    const px = Math.round(fx);
+    const py = Math.round(fy);
+    if (px < 0 || px >= W || py < 0 || py >= H) continue;
+    const idx = py * W + px;
+    if (!m[idx]) continue;
+    if (compId && compSizes) {
+      const cid = compId[idx];
+      if (cid >= 0 && compSizes[cid] < minLen) continue;
+      if ((cid === cidA || cid === cidB) && (d0 <= 256 || d1 <= 256)) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+function curveIntersectsBox(x0, y0, cx, cy, x1, y1, b, pad = 12) {
   const bx0 = b.x0 - pad, by0 = b.y0 - pad, bx1 = b.x1 + pad, by1 = b.y1 + pad;
-  const mx = (x0 + x1) * 0.5, my = (y0 + y1) * 0.5;
-  if (mx >= bx0 && mx <= bx1 && my >= by0 && my <= by1) return true;
-  // 取樣線段是否經過文字框
-  for (let t = 0.2; t <= 0.8; t += 0.2) {
-    const px = x0 + (x1 - x0) * t, py = y0 + (y1 - y0) * t;
+  for (let t = 0.15; t <= 0.85; t += 0.14) {
+    const u = 1 - t;
+    const px = u * u * x0 + 2 * u * t * cx + t * t * x1;
+    const py = u * u * y0 + 2 * u * t * cy + t * t * y1;
     if (px >= bx0 && px <= bx1 && py >= by0 && py <= by1) return true;
   }
   return false;
 }
 
-// 接駁斷線（例如被高度數字或方格線切斷的位置）
-function bridge(m, eps, W, H, R, textBoxes = [], frameBox = null) {
-  const border = 0;
-  const pts = eps.filter((e) => e.x > border && e.y > border && e.x < W - 1 - border && e.y < H - 1 - border);
-  const Rtext = Math.round(Math.max(W, H) / 11);
+// 接駁斷線（支援短缺口優先修補、寬文字缺口曲線接駁，且保證不橫跨其他等高線）
+function bridge(m, eps, W, H, R, textBoxes = [], frameBox = null, shortOnly = false, minLen = 25) {
+  const pts = eps.filter((e) => e.x > 0 && e.y > 0 && e.x < W - 1 && e.y < H - 1);
+  const L = Math.max(W, H);
+  const Rtext = shortOnly ? R : Math.round(L * 0.26);
+  const compInfo = label(W, H, (i) => m[i] === 1, true);
   const cand = [];
   for (let a = 0; a < pts.length; a++) {
     for (let b = a + 1; b < pts.length; b++) {
       const A = pts[a], B = pts[b];
       const vx = B.x - A.x, vy = B.y - A.y, d = Math.hypot(vx, vy);
       if (d < 1 || d > Rtext) continue;
-      if (d > R) {
+      const ux = vx / d, uy = vy / d;
+      const a1 = A.dx * ux + A.dy * uy, a2 = -(B.dx * ux + B.dy * uy);
+      if (shortOnly) {
+        if (a1 < 0.45 || a2 < 0.45) continue;
+      } else {
+        if (a1 < 0.25 || a2 < 0.25) continue;
+        if (d > R && (a1 + a2) < 0.85) continue;
+      }
+      const { cx, cy } = quadControlPoint(A, B);
+      if (!shortOnly && d > R) {
         let hitsText = false;
         if (textBoxes && textBoxes.length) {
           for (const tb of textBoxes) {
-            if (segIntersectsBox(A.x, A.y, B.x, B.y, tb, 8)) { hitsText = true; break; }
+            if (curveIntersectsBox(A.x, A.y, cx, cy, B.x, B.y, tb, 16)) { hitsText = true; break; }
           }
         }
-        if (!hitsText) continue;
+        if (!hitsText && !(d <= L * 0.16 && a1 > 0.70 && a2 > 0.70)) continue;
       }
-      const ux = vx / d, uy = vy / d;
-      const a1 = A.dx * ux + A.dy * uy, a2 = -(B.dx * ux + B.dy * uy);
-      if (a1 < 0.35 || a2 < 0.35) continue;
-      cand.push({ a, b, cost: d * (3 - a1 - a2) });
+      const cidA = compInfo.id[A.i], cidB = compInfo.id[B.i];
+      if (d >= 16 && curveHitsMask(m, W, H, A.x, A.y, cx, cy, B.x, B.y, compInfo.id, compInfo.sizes, minLen, cidA, cidB)) continue;
+      cand.push({ a, b, cx, cy, cost: d * (3 - a1 - a2) });
     }
   }
   cand.sort((p, q) => p.cost - q.cost);
@@ -385,10 +805,14 @@ function bridge(m, eps, W, H, R, textBoxes = [], frameBox = null) {
   let nb = 0;
   for (const c of cand) {
     if (used[c.a] || used[c.b]) continue;
+    const A = pts[c.a], B = pts[c.b];
+    const cidA = compInfo.id[A.i], cidB = compInfo.id[B.i];
+    if (Math.hypot(B.x - A.x, B.y - A.y) >= 16 && curveHitsMask(m, W, H, A.x, A.y, c.cx, c.cy, B.x, B.y, compInfo.id, compInfo.sizes, minLen, cidA, cidB)) continue;
     used[c.a] = used[c.b] = 1;
-    drawLine(m, W, H, pts[c.a].x, pts[c.a].y, pts[c.b].x, pts[c.b].y, 1.2);
+    drawQuad(m, W, H, A.x, A.y, c.cx, c.cy, B.x, B.y, 1.3);
     nb++;
   }
+  if (shortOnly) return nb;
   // 未能配對、但接近地圖邊界或已移除外框線的線端 → 朝外側延伸至邊界
   const maxExt = R * 0.55;
   for (let k = 0; k < pts.length; k++) {
@@ -400,12 +824,12 @@ function bridge(m, eps, W, H, R, textBoxes = [], frameBox = null) {
     if (e.dy > 0.2) t = Math.min(t, (H - 1 - e.y) / e.dy);
     if (e.dy < -0.2) t = Math.min(t, -e.y / e.dy);
     const nearFrame = frameBox && (
-      (frameBox.top >= 0 && e.y - frameBox.top <= 14 && e.dy < -0.25) ||
-      (frameBox.bottom >= 0 && frameBox.bottom - e.y <= 14 && e.dy > 0.25) ||
-      (frameBox.left >= 0 && e.x - frameBox.left <= 14 && e.dx < -0.25) ||
-      (frameBox.right >= 0 && frameBox.right - e.x <= 14 && e.dx > 0.25)
+      (frameBox.top >= 0 && e.y - frameBox.top <= 16 && e.dy < -0.25) ||
+      (frameBox.bottom >= 0 && frameBox.bottom - e.y <= 16 && e.dy > 0.25) ||
+      (frameBox.left >= 0 && e.x - frameBox.left <= 16 && e.dx < -0.25) ||
+      (frameBox.right >= 0 && frameBox.right - e.x <= 16 && e.dx > 0.25)
     );
-    if (t < maxExt || (nearFrame && t < Rtext)) {
+    if (t < maxExt || (nearFrame && t < Rtext * 0.5)) {
       drawLine(m, W, H, e.x, e.y, Math.max(0, Math.min(W - 1, e.x + e.dx * (t + 1))), Math.max(0, Math.min(H - 1, e.y + e.dy * (t + 1))), 1.2);
     }
   }
@@ -437,7 +861,7 @@ function median(a) {
   return s.length % 2 ? s[k] : (s[k - 1] + s[k]) / 2;
 }
 
-const IV_CANDIDATES = [5, 10, 20, 25, 40, 50, 100, 1, 2, 2.5, 15, 30, 200];
+const IV_CANDIDATES = [5, 10, 20, 25, 40, 50, 100, 200, 250, 500, 1000, 1, 2, 2.5, 15, 30];
 
 /**
  * @param {object} opt
@@ -449,18 +873,33 @@ export function autoInterpret(opt) {
   const m = new Uint8Array(opt.mask);
   const minLen = Math.max(25, Math.round(L / 35));
 
-  // 移除外框線、直線方格網與文字區筆劃
+  // 1. 移除外框線、OCR 文字框、傾斜剖面線（H1-H2）與虛線投影線
   const frameBox = stripFramesAndGrid(m, W, H);
   maskTextBoxes(m, W, H, opt.textBoxes);
+  stripTiltedStraightLines(m, W, H, frameBox);
+
+  // 2. 第一輪短缺口修補（只對長度 >= minLen 的真實等高線修補 4..18px 小缺口，不把相鄰文字字元連起來）
+  const preLines = label(W, H, (i) => m[i] === 1, true);
+  const sk1 = thin(m, W, H);
+  pruneSpurs(sk1, W, H, 6);
+  const eps1 = endpoints(sk1, W, H).filter((e) => {
+    const cid = preLines.id[e.i];
+    return cid >= 0 && preLines.sizes[cid] >= minLen;
+  });
+  const nShortBridges = bridge(m, eps1, W, H, Math.max(18, Math.round(L / 40)), [], frameBox, true, minLen);
+
+  // 3. 自動偵測其餘未標記的細小文字群（如「米」、「H1」），清除並記錄為文字框
+  const autoTextBoxes = detectTextBlobs(m, W, H, minLen);
+  const allTextBoxes = [...(opt.textBoxes || []), ...autoTextBoxes];
   removeSmall(m, W, H, minLen);
 
-  // 骨架化、剪除短毛刺、接駁斷線
+  // 4. 第二輪骨架化與寬文字缺口曲線接駁（如「2,000 米」、「1,500 米」）
   const sk = thin(m, W, H);
   pruneSpurs(sk, W, H, 6);
   const eps = endpoints(sk, W, H);
-  const nBridges = bridge(m, eps, W, H, Math.round(L / 18), opt.textBoxes || [], frameBox);
+  const nBridges = nShortBridges + bridge(m, eps, W, H, Math.round(L / 18), allTextBoxes, frameBox, false, minLen);
 
-  // 等高線（8 連通）
+  // 3. 等高線（8 連通）
   const lines = label(W, H, (i) => m[i] === 1, true);
   for (let i = 0; i < n; i++) {
     const l = lines.id[i];
@@ -468,7 +907,7 @@ export function autoInterpret(opt) {
   }
   const lid = lines.id, nL = lines.count, lsize = lines.sizes;
 
-  // 區域（4 連通）
+  // 4. 區域（4 連通）
   const regs = label(W, H, (i) => m[i] === 0, false);
   const rid = regs.id, nR = regs.count, rsize = regs.sizes;
   const minReg = Math.max(40, Math.round(n * 0.0003));
@@ -496,11 +935,26 @@ export function autoInterpret(opt) {
     lineRegs[l].push(r); regLines[r].push(l);
   }
 
+  // 忽略不分割區域的短懸空線段（例如比例尺橫框、指北針、孤立數字或邊角殘留線段）
+  const dividingCount = lineRegs.filter((rs) => rs.length >= 2).length;
+  if (dividingCount >= 2) {
+    const maxDangle = Math.round(L * 0.45);
+    for (let l = 0; l < nL; l++) {
+      if (lineRegs[l].length < 2 && lsize[l] < maxDangle) {
+        for (const r of lineRegs[l]) {
+          const idx = regLines[r].indexOf(l);
+          if (idx >= 0) regLines[r].splice(idx, 1);
+        }
+        lineRegs[l] = [];
+      }
+    }
+  }
+
   const regionOrder = [];
   for (let r = 0; r < nR; r++) if (validR(r) && regLines[r].length) regionOrder.push(r);
   regionOrder.sort((a, b) => border[b] - border[a] || rsize[b] - rsize[a]);
 
-  // 等高線–區域二分圖上的最短路徑（回傳經過的等高線數 d、pathL、pathR）
+  // 等高線–區域二分圖上的最短路徑
   function contourShortestPath(lStart, lEnd, maxDist = 1000) {
     if (lStart === lEnd) return { d: 0, pathL: [lStart], pathR: [] };
     const dist = new Int32Array(nL).fill(-1);
@@ -540,7 +994,6 @@ export function autoInterpret(opt) {
     return { d: pathL.length - 1, pathL, pathR };
   }
 
-  // 檢查穿過等高線 l 離開區域 r 後，另一側是否為不接觸地圖邊界的封閉區域
   function isEnclosedBehind(l, r) {
     const startRegs = lineRegs[l].filter((x) => x !== r);
     if (!startRegs.length) return false;
@@ -567,7 +1020,6 @@ export function autoInterpret(opt) {
     return true;
   }
 
-  // 單一根區域 BFS（供無標籤／單標籤／未連通分量後備）
   function bfsFrom(root, startRegs) {
     const dL = new Int32Array(nL).fill(UNV), dR = new Int32Array(nR).fill(UNV);
     const cL = new Int32Array(nL).fill(-1), cR = new Int32Array(nR).fill(-1);
@@ -608,6 +1060,9 @@ export function autoInterpret(opt) {
       }
     }
     const rec = { ...lb, line: best >= 0 ? lid[best] : -1, dist: Math.sqrt(bd), status: 'unused' };
+    // 排除疑似角落比例尺的孤立 "0"
+    const inCorner = (lb.y > H * 0.78 || lb.y < H * 0.12) && (lb.x > W * 0.65 || lb.x < W * 0.35);
+    if (lb.value === 0 && inCorner && rec.dist > Rl * 0.25) continue;
     if (lb.kind === 'spot' || best < 0 || rec.dist > Rl * 0.65) spotsIn.push(rec);
     else labs.push(rec);
   }
@@ -646,7 +1101,7 @@ export function autoInterpret(opt) {
           if (!isInt) score -= 2;
           else if (p.d === 1 && Math.round(q) === 1) { score += 3; hasPosMatch = true; }
           else if (Math.round(q) <= p.d) { score += 2; hasPosMatch = true; }
-          else score -= 2; // 違反介值定理
+          else score -= 2;
         }
         if (hasPosMatch && (score > bestScore || (score === bestScore && cand > bestIv))) {
           bestScore = score;
@@ -661,7 +1116,7 @@ export function autoInterpret(opt) {
     if (!iv) iv = opt.fallbackInterval || 20;
   }
 
-  // 離群值過濾：檢查是否接近等高距整數倍 + 拓撲相容投票
+  // 離群值過濾
   const lineLevelRaw = new Map();
   for (const [l, val] of lv) {
     const q = val / iv;
@@ -701,7 +1156,7 @@ export function autoInterpret(opt) {
 
   // 建立高度解
   const hL = new Float64Array(nL).fill(NaN);
-  const kR = new Int32Array(nR).fill(UNV); // 區域 r 的高度帶為 (k*iv, (k+1)*iv)
+  const kR = new Int32Array(nR).fill(UNV);
   const enteredFrom = new Int32Array(nR).fill(UNV);
   const eL = new Int32Array(nL).fill(UNV);
 
@@ -722,10 +1177,8 @@ export function autoInterpret(opt) {
 
   if (knownLines.length >= 2) {
     usedIVT = true;
-    // 1. 寫入已知等高線整數層級
     for (const l of knownLines) eL[l] = lineLevelRaw.get(l);
 
-    // 2. 最短路徑精確鎖定：|Δe| === d 時，路徑上每條線與區域皆唯一確定
     for (let a = 0; a < knownLines.length; a++) {
       for (let b = a + 1; b < knownLines.length; b++) {
         const la = knownLines[a], lb = knownLines[b];
@@ -745,7 +1198,6 @@ export function autoInterpret(opt) {
       }
     }
 
-    // 3. 同區域多條已賦值等高線推算區域高度帶（重複兩輪：先用鄰居確定，再處理無鄰居資訊的）
     const resolveSameRegion = (allowFallback) => {
       let changed = false;
       for (const r of regionOrder) {
@@ -788,13 +1240,11 @@ export function autoInterpret(opt) {
       return changed;
     };
 
-    // 4. 交替執行介值定理傳播直到收斂
     let progress = true;
     while (progress) {
       progress = false;
       if (resolveSameRegion(false)) progress = true;
 
-      // 規則 1：等高線兩側高度帶互補
       for (let l = 0; l < nL; l++) {
         if (eL[l] === UNV) continue;
         let knownSide = -1;
@@ -810,7 +1260,6 @@ export function autoInterpret(opt) {
         }
       }
 
-      // 規則 2：區域高度帶推向相鄰未賦值等高線
       for (const r of regionOrder) {
         if (kR[r] === UNV) continue;
         let eIn = enteredFrom[r];
@@ -832,10 +1281,8 @@ export function autoInterpret(opt) {
       if (!progress && resolveSameRegion(true)) progress = true;
     }
 
-    // 把已解決的整數層級轉為高度
     for (let l = 0; l < nL; l++) if (eL[l] !== UNV) hL[l] = eL[l] * iv;
 
-    // 5. 若仍有未連通分量，用單一根區域 BFS 補齊（對齊已知中位數基準）
     const unresolvedRegions = regionOrder.filter((r) => kR[r] === UNV);
     if (unresolvedRegions.length) {
       const solvedVals = [];
@@ -855,7 +1302,6 @@ export function autoInterpret(opt) {
       }
     }
 
-    // 6. 若使用者明確按「🔄 反轉高低」，將所有高度對中點翻轉
     if (opt.forceSign === -1) {
       let mn = Infinity, mx = -Infinity;
       for (let l = 0; l < nL; l++) if (hL[l] === hL[l]) { mn = Math.min(mn, hL[l]); mx = Math.max(mx, hL[l]); }
@@ -871,7 +1317,6 @@ export function autoInterpret(opt) {
       }
     }
   } else {
-    // 0 或 1 條一致標籤：使用邊界最大區域為根作 BFS
     const sign = opt.forceSign || 1;
     solvedSign = sign;
     const leaves = regionOrder.filter((r) => regLines[r].length === 1 && border[r] > 0);
@@ -908,10 +1353,14 @@ export function autoInterpret(opt) {
 
   // 建立回傳結構
   const lineHeights = new Float32Array(n).fill(NaN);
+  const distinctContourHeights = new Set();
+  for (let l = 0; l < nL; l++) if (hL[l] === hL[l]) distinctContourHeights.add(hL[l]);
+
   const result = {
     lineHeights, spots: [], anchors: [], readLabels: [...labs, ...spotsIn], mask: m,
     interval: iv, ivSource, sign: solvedSign, nLines: 0, nBridges,
     relative, usedLabels: 0, usedIVT, strippedFrames: frameBox.stripped,
+    distinctContourCount: distinctContourHeights.size,
   };
 
   for (const lb of labs) {
@@ -939,7 +1388,7 @@ export function autoInterpret(opt) {
   ls.sort((a, b) => lsize[b] - lsize[a]);
   for (const l of ls.slice(0, 80)) result.anchors.push({ x: pick[l] % W, y: (pick[l] / W) | 0, h: hL[l] });
 
-  // 山頂／窪地高度點：優先採用讀到的高度點，其餘封閉葉區域自動補估計高度點
+  // 山頂／台地高度點：優先採用讀到的高度點；只有在至少有 2 個不同等高線高度時才補圓滑自動山頂
   const dt = distanceTransform(m, W, H);
   const far = new Float32Array(nR).fill(-1), farI = new Int32Array(nR).fill(-1);
   for (let i = 0; i < n; i++) {
@@ -966,15 +1415,23 @@ export function autoInterpret(opt) {
       regHasSpot.add(r);
     }
   }
-  for (let r = 0; r < nR; r++) {
-    if (!validR(r) || border[r] > 0 || regLines[r].length !== 1 || regHasSpot.has(r) || farI[r] < 0) continue;
-    const l = regLines[r][0];
-    if (hL[l] !== hL[l] || kR[r] === UNV) continue;
-    const e = Math.round(hL[l] / iv);
-    if (kR[r] === e) {
-      result.spots.push({ x: farI[r] % W, y: (farI[r] / W) | 0, h: hL[l] + iv * 0.5, auto: true });
-    } else if (kR[r] === e - 1) {
-      result.spots.push({ x: farI[r] % W, y: (farI[r] / W) | 0, h: hL[l] - iv * 0.5, auto: true });
+  const minPeakArea = Math.max(120, Math.round(n * 0.001));
+  if (distinctContourHeights.size >= 2) {
+    for (let r = 0; r < nR; r++) {
+      if (!validR(r) || border[r] > 0 || regLines[r].length !== 1 || regHasSpot.has(r) || farI[r] < 0) continue;
+      if (rsize[r] < minPeakArea || far[r] < 6) continue;
+      const l = regLines[r][0];
+      if (hL[l] !== hL[l] || kR[r] === UNV) continue;
+      const e = Math.round(hL[l] / iv);
+      // 大面積平坦山頂（台地）用較寬半徑平滑抬高，避免形成尖針狀
+      const isPlateau = far[r] > L * 0.075;
+      const rad = Math.max(3, Math.round(far[r] * (isPlateau ? 0.45 : 0.30)));
+      const boost = iv * (isPlateau ? 0.30 : 0.45);
+      if (kR[r] === e) {
+        result.spots.push({ x: farI[r] % W, y: (farI[r] / W) | 0, h: hL[l] + boost, auto: true, rad });
+      } else if (kR[r] === e - 1) {
+        result.spots.push({ x: farI[r] % W, y: (farI[r] / W) | 0, h: hL[l] - boost, auto: true, rad });
+      }
     }
   }
 

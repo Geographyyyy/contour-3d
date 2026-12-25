@@ -372,7 +372,7 @@ async function runAutoPipeline({ skipRead = false } = {}) {
         const v = S.labels[i];
         if (v === v && v !== last) { distinct.add(v); last = v; if (distinct.size >= 2) break; }
       }
-      for (const sp of S.spots) distinct.add(sp.h);
+      for (const sp of S.spots) if (!sp.auto) distinct.add(sp.h);
 
       if (distinct.size >= 2) {
         S.terrain = solveHeightmap(S.labels, S.W, S.H, S.spots, +$('quality').value, +$('smooth').value);
